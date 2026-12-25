@@ -91,9 +91,21 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
   return Buffer;
 }
 
+// Highball HB_FEX_SHARED_MB: a shared code buffer of this size (MB, over 128) from the start. Moving to a new buffer, to grow
+// or because one is full, throws away every translation, which a big game does again and again. Memory is only used as
+// code fills it. Links longer than the 128 MB a branch reaches go through the dispatcher (ExitFunctionLink).
+static size_t HbSharedCodeBufferSize() {
+  static const size_t Size = [] {
+    const char* Setting = std::getenv("HB_FEX_SHARED_MB");
+    const size_t Bytes = (Setting ? std::min<size_t>(std::strtoull(Setting, nullptr, 10), 2048) : 0) << 20;
+    return Bytes > MAX_CODE_SIZE ? Bytes : 0;
+  }();
+  return Size;
+}
+
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+    AllocateNew(std::max(INITIAL_CODE_SIZE, HbSharedCodeBufferSize()));
   }
   return Latest;
 }
@@ -105,12 +117,12 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
   }
 
   auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+  NewCodeBufferSize = std::max(std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE), HbSharedCodeBufferSize());
   return AllocateNew(NewCodeBufferSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MAX_CODE_SIZE);
+  return AllocateNew(std::max(MAX_CODE_SIZE, HbSharedCodeBufferSize()));
 }
 
 // Highball HB_FEX_PRIVATE_MB: a private code buffer at least this big (MB), so a thread whose code is retranslated in
