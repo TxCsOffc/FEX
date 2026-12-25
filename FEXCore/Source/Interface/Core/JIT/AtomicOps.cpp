@@ -12,6 +12,9 @@ $end_info$
 namespace FEXCore::CPU {
 DEF_OP(CASPair) {
   auto Op = IROp->C<IR::IROp_CASPair>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), 2 * IR::OpSizeToSize(IROp->ElementSize), true);
+  }
   LOGMAN_THROW_A_FMT(IROp->ElementSize == IR::OpSize::i32Bit || IROp->ElementSize == IR::OpSize::i64Bit, "Wrong element size");
   // Size is the size of each pair element
   auto Dst0 = GetReg(Op->OutLo);
@@ -91,6 +94,9 @@ DEF_OP(CASPair) {
 
 DEF_OP(CAS) {
   auto Op = IROp->C<IR::IROp_CAS>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
   // DataSrc = *Src1
@@ -140,6 +146,9 @@ DEF_OP(CAS) {
 
 DEF_OP(AtomicSwap) {
   auto Op = IROp->C<IR::IROp_AtomicSwap>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
   LOGMAN_THROW_A_FMT(
     OpSize == IR::OpSize::i64Bit || OpSize == IR::OpSize::i32Bit || OpSize == IR::OpSize::i16Bit || OpSize == IR::OpSize::i8Bit, "Unexpecte"
@@ -169,6 +178,9 @@ DEF_OP(AtomicSwap) {
 
 DEF_OP(AtomicFetchAdd) {
   auto Op = IROp->C<IR::IROp_AtomicFetchAdd>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
@@ -190,6 +202,9 @@ DEF_OP(AtomicFetchAdd) {
 
 DEF_OP(AtomicFetchSub) {
   auto Op = IROp->C<IR::IROp_AtomicFetchSub>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
@@ -212,6 +227,9 @@ DEF_OP(AtomicFetchSub) {
 
 DEF_OP(AtomicFetchAnd) {
   auto Op = IROp->C<IR::IROp_AtomicFetchAnd>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
@@ -234,6 +252,9 @@ DEF_OP(AtomicFetchAnd) {
 
 DEF_OP(AtomicFetchCLR) {
   auto Op = IROp->C<IR::IROp_AtomicFetchCLR>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
@@ -255,6 +276,9 @@ DEF_OP(AtomicFetchCLR) {
 
 DEF_OP(AtomicFetchOr) {
   auto Op = IROp->C<IR::IROp_AtomicFetchOr>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
@@ -276,6 +300,9 @@ DEF_OP(AtomicFetchOr) {
 
 DEF_OP(AtomicFetchXor) {
   auto Op = IROp->C<IR::IROp_AtomicFetchXor>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
@@ -297,6 +324,9 @@ DEF_OP(AtomicFetchXor) {
 
 DEF_OP(AtomicFetchNeg) {
   auto Op = IROp->C<IR::IROp_AtomicFetchNeg>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 

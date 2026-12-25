@@ -34,6 +34,12 @@ public:
 
   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+  // Highball HB_FEX_SMC_INLINE_BLOCK_REMOVE: a block's own byte check failed on a page whose translations all check
+  // themselves; removes the unit's entry and the resuming block's entry alone and returns true, or false when the page
+  // is not such a page (the caller then invalidates the page)
+  virtual bool HbRemoveGuestBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) {
+    return false;
+  }
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;

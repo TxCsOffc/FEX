@@ -138,6 +138,17 @@ namespace CPU {
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
 
+    // From the next ClearCache on, this thread compiles into code buffers of its own instead of the shared ones
+    // (its code carries its debug breakpoints). Never leaves them again.
+    void SetPrivateCodeBuffer(bool Private) {
+      PrivateCodeBuffer = Private;
+    }
+    bool IsPrivateCodeBuffer() const {
+      return PrivateCodeBuffer;
+    }
+    // Highball HB_FEX_PRIVATE_CHURN: blocks this thread compiled whose entry lies in writable code memory
+    uint64_t HbWritableCompiles {};
+
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes
     // to be able to handle a 256-bit vector store to a slot.
@@ -157,6 +168,8 @@ namespace CPU {
     fextl::vector<fextl::shared_ptr<CodeBuffer>> SignalHandlerCodeBuffers;
 
     SharedCodeBufferManager& SharedCodeBuffers;
+
+    bool PrivateCodeBuffer {};
 
   private:
     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);

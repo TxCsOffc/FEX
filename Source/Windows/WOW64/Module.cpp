@@ -13,6 +13,7 @@ $end_info$
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/DebugRegisters.h>
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -119,6 +120,10 @@ struct FrontendThreadData {
   EXCEPTION_RECORD TmpRecord {};
   bool InLockedRWXRead {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
+  // x86 debug registers the 32-bit context brought, taken by the thread at its next block start
+  // (CpuStateFrame::DebugRegistersQueued, HandleSuspendInterrupt)
+  uint64_t PendingDR[4] {};
+  uint64_t PendingDR7 {};
 
   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {
@@ -199,6 +204,48 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
 } // namespace
 
 namespace Context {
+// The debug registers a thread will run with: queued ones if any, else its own
+static void EffectiveDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t*& DR, uint64_t& DR7) {
+  const auto& State = Thread->CurrentFrame->State;
+  if (Thread->CurrentFrame->DebugRegistersQueued) {
+    const auto* Data = GetFrontendThreadData(Thread);
+    DR = Data->PendingDR;
+    DR7 = Data->PendingDR7;
+  } else {
+    DR = State.dr;
+    DR7 = State.dr7;
+  }
+}
+
+static void QueueDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const WOW64_CONTEXT* Context) {
+  const uint64_t DR[4] = {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
+  const uint64_t DR7 = FEXCore::X86State::WowDebugRegisterDR7(DR, Context->Dr7);
+  const uint64_t* CurrentDR;
+  uint64_t CurrentDR7;
+  EffectiveDebugRegisters(Thread, CurrentDR, CurrentDR7);
+  if (DR7 == CurrentDR7 && !memcmp(DR, CurrentDR, sizeof(DR))) {
+    return;
+  }
+  auto* Data = GetFrontendThreadData(Thread);
+  memcpy(Data->PendingDR, DR, sizeof(DR));
+  Data->PendingDR7 = DR7;
+  Thread->CurrentFrame->DebugRegistersQueued = 1;
+}
+
+// At a block start (the trap of the doorbell check): recompiling for new breakpoints is safe here
+static void ConsumePendingDebugRegisters(FEXCore::Core::InternalThreadState* Thread) {
+  if (!Thread->CurrentFrame->DebugRegistersQueued) {
+    return;
+  }
+  const auto* Data = GetFrontendThreadData(Thread);
+  auto& State = Thread->CurrentFrame->State;
+  if (State.resume_flag_rip != State.rip) {
+    State.resume_flag_rip = ~0ULL;
+  }
+  Thread->CurrentFrame->DebugRegistersQueued = 0;
+  CTX->SetDebugRegisters(Thread, Data->PendingDR, Data->PendingDR7);
+}
+
 void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   auto& State = Thread->CurrentFrame->State;
   WOW64_CONTEXT* Context = GetWow64Context();
@@ -216,6 +263,14 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
 
   State.rip = Context->Eip;
   CTX->SetFlagsFromCompactedEFLAGS(Thread, Context->EFlags);
+  // RF lets the instruction the thread resumes at run once without taking its instruction breakpoint
+  State.resume_flag_rip = State.flags[FEXCore::X86State::RFLAG_RF_LOC] ? State.rip : ~0ULL;
+  State.flags[FEXCore::X86State::RFLAG_RF_LOC] = 0;
+
+  // The debug registers DR0-DR3 and DR7 as the 32-bit context holds them (DR6 is only ever the emulator's). This runs
+  // after a system call, with the block that made it to return to, where recompiling for them is not safe: the thread
+  // takes them at its next block start instead.
+  QueueDebugRegisters(Thread, Context);
 
   State.es_idx = Context->SegEs & 0xffff;
   State.cs_idx = Context->SegCs & 0xffff;
@@ -249,72 +304,21 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
 
   State.FCW = XSave->ControlWord;
-  State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (XSave->StatusWord >> 9) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (XSave->StatusWord >> 10) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
-  State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
+  FEX::Windows::SetX87StatusWord(State, XSave->StatusWord);
   State.AbridgedFTW = XSave->TagWord;
 
-  // If any of the debug register state changed then we need to invalidate.
-  const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
-  const bool Dr1Changed = (Context->Dr1 != State.Dr[1]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 20) | (0b11 << 2)));
-  const bool Dr2Changed = (Context->Dr2 != State.Dr[2]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 24) | (0b11 << 4)));
-  const bool Dr3Changed = (Context->Dr3 != State.Dr[3]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 28) | (0b11 << 6)));
-
-  if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    // Need to clear both context and state addresses if changed.
-    // Only if the BP type was instruction class.
-    if (Dr0Changed) {
-      if (Context->Dr0 && ((Context->Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr0, 8, false);
-      }
-
-      if (State.Dr[0] && ((State.Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[0], 8, false);
-      }
-    }
-    if (Dr1Changed) {
-      if (Context->Dr1 && ((Context->Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr1, 8, false);
-      }
-
-      if (State.Dr[1] && ((State.Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[1], 8, false);
-      }
-    }
-    if (Dr2Changed) {
-      if (Context->Dr2 && ((Context->Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr2, 8, false);
-      }
-
-      if (State.Dr[2] && ((State.Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[2], 8, false);
-      }
-    }
-    if (Dr3Changed) {
-      if (Context->Dr3 && ((Context->Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr3, 8, false);
-      }
-
-      if (State.Dr[3] && ((State.Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[3], 8, false);
-      }
-    }
-  }
-
-  // Update context now that we have invalidated.
-  State.Dr[0] = Context->Dr0;
-  State.Dr[1] = Context->Dr1;
-  State.Dr[2] = Context->Dr2;
-  State.Dr[3] = Context->Dr3;
-  State.Dr6 = Context->Dr6;
-  State.Dr7 = Context->Dr7;
+  // MXCSR: the JIT keeps the control bits in the state and arms the trap enables from them; the status flags are
+  // the FPSR cumulative bits while it runs. Native code ran since the context was stored (a system call, an exception
+  // handler that may have changed MXCSR), so both come from the context.
+  State.mxcsr = XSave->MxCsr & 0xFFC0;
+  uint64_t FPSR;
+  __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
+  FPSR = (FPSR & ~0x9fULL) | FEX::Windows::FPSRBitsFromMXCSRFlags(XSave->MxCsr & 0x3f);
+  __asm volatile("msr fpsr, %[fpsr]" ::[fpsr] "r"(FPSR));
 }
 
-void StoreWowContextFromState(WOW64_CONTEXT* Context) {
+// FPSR: the host FPSR holding the guest's MXCSR status flags (the faulting context's for an exception)
+void StoreWowContextFromState(WOW64_CONTEXT* Context, uint64_t FPSR) {
   auto Thread = GetTLS().ThreadState();
   auto& State = Thread->CurrentFrame->State;
 
@@ -331,6 +335,19 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 
   Context->Eip = State.rip;
   Context->EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+
+  // As WoW64 reports them (DebugRegistersForWowContext): DR6 with the bits of a hit being delivered, all 0 while DR7
+  // keeps nothing. Queued ones are the thread's already.
+  const uint64_t* DR;
+  uint64_t DR7;
+  EffectiveDebugRegisters(Thread, DR, DR7);
+  const auto Regs = FEXCore::X86State::DebugRegistersForWowContext(DR, State.dr6, DR7);
+  Context->Dr0 = Regs.DR[0];
+  Context->Dr1 = Regs.DR[1];
+  Context->Dr2 = Regs.DR[2];
+  Context->Dr3 = Regs.DR[3];
+  Context->Dr6 = static_cast<uint32_t>(Regs.DR6);
+  Context->Dr7 = static_cast<uint32_t>(Regs.DR7);
 
   Context->SegEs = State.es_idx;
   Context->SegCs = State.cs_idx;
@@ -354,10 +371,10 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
 
   XSave->ControlWord = State.FCW;
-  XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
-                      (State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
-                      (State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+  XSave->StatusWord = FEX::Windows::X87StatusWord(State);
   XSave->TagWord = State.AbridgedFTW;
+  XSave->MxCsr = (State.mxcsr & 0xFFC0) | FEX::Windows::MXCSRFlagsFromFPSR(static_cast<uint32_t>(FPSR));
+  XSave->MxCsr_Mask = 0xFFFF;
 
   Context->FloatSave.ControlWord = XSave->ControlWord;
   Context->FloatSave.StatusWord = XSave->StatusWord;
@@ -378,7 +395,9 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 }
 
 void FlushThreadStateContext() {
-  StoreWowContextFromState(GetWow64Context());
+  uint64_t FPSR;
+  __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
+  StoreWowContextFromState(GetWow64Context(), FPSR);
 }
 
 void ReconstructThreadState(CONTEXT* Context) {
@@ -392,6 +411,9 @@ void ReconstructThreadState(CONTEXT* Context) {
   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
     State.gregs[i] = Context->X[Config.SRAGPRMapping[i]];
   }
+
+  // A REP MOVS/STOS stopped inside its copy loop continues from the iteration it reached, as on x86
+  CTX->RestoreStringOpProgressFromHostPC(Thread, Context->Pc, Context->X);
 
   // Spill all SRA FPRs
   for (size_t i = 0; i < Config.SRAFPRCount; i++) {
@@ -409,11 +431,7 @@ WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
   }
 
   WOW64_CONTEXT* WowContext = GetWow64Context();
-  auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
-  XSave->ControlWord = 0x27f;
-  XSave->MxCsr = 0x1f80;
-
-  StoreWowContextFromState(WowContext);
+  StoreWowContextFromState(WowContext, Context->Fpsr);
   return WowContext;
 }
 
@@ -449,7 +467,7 @@ void UnlockJITContext() {
   }
 }
 
-bool HandleSuspendInterrupt(CONTEXT* Context) {
+bool HandleSuspendInterrupt(CONTEXT* Context, EXCEPTION_RECORD* Exception) {
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
     return false;
@@ -457,11 +475,28 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
 
   // Since interrupts only happen at the start of blocks, the reconstructed state should be entirely accurate
   ReconstructThreadState(Context);
-  FlushThreadStateContext();
+  // The same check stops for debug registers the 32-bit context brought (QueueDebugRegisters), and for a data
+  // breakpoint the previous instruction hit: #DB, a trap with EIP at this instruction, raised as a guest exception
+  // by the caller
+  auto* Thread = GetTLS().ThreadState();
+  ConsumePendingDebugRegisters(Thread);
+  if (Thread->CurrentFrame->DebugWatchHit) {
+    Thread->CurrentFrame->DebugWatchHit = 0;
+    Exception->ExceptionCode = EXCEPTION_SINGLE_STEP;
+    Exception->ExceptionFlags = 0;
+    Exception->NumberParameters = 0;
+    return false;
+  }
+  StoreWowContextFromState(GetWow64Context(), Context->Fpsr);
 
   // Yield to the suspender
   UnlockJITContext();
   LockJITContext();
+
+  // The context may have been changed meanwhile (SetThreadContext): continue with the MXCSR flags it holds now
+  uint64_t FPSR;
+  __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
+  Context->Fpsr = static_cast<DWORD>(FPSR);
 
   // Adjust context to return to the dispatcher, reloading SRA from thread state
   const auto& Config = SignalDelegator->GetConfig();
@@ -753,6 +788,9 @@ void BTCpuThreadInit() {
   static constexpr size_t DefaultWow64CS {4};
   std::scoped_lock Lock(ThreadCreationMutex);
   FEX::Windows::InitCRTThread();
+  if (Context::HandlerConfig) {
+    Context::HandlerConfig->ThreadInit();
+  }
   auto* Thread = CTX->CreateThread();
 
   // Default segment setup.
@@ -950,7 +988,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     return false;
   }
 
-  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && Context::HandleSuspendInterrupt(Context)) {
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && Context::HandleSuspendInterrupt(Context, Exception)) {
     LogMan::Msg::DFmt("Resumed from suspend");
     return true;
   }
@@ -966,7 +1004,36 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
 
   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
-  Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData);
+
+  auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+  const bool HostFault = !Fault.FaultToTopAndGeneratedException;
+  const bool IntoTrap = !HostFault && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_OF;
+  BOOL FirstChance = TRUE;
+  EXCEPTION_RECORD GuestException =
+    FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance,
+                                       FEX::Windows::X87PendingExceptions(Thread->CurrentFrame->State));
+  if (FEX::Windows::ReportsResumeFlag(GuestException.ExceptionCode, IntoTrap)) {
+    WowContext->EFlags |= 1U << FEXCore::X86State::RFLAG_RF_LOC; // the EFLAGS image of a fault has RF set
+  }
+  if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+    WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+  }
+  // A debug trap reported its DR6 bits in that context and the thread's DR6 reads 0 from here on, as on Windows. A
+  // data breakpoint matched by an instruction that then faulted is not reported: the instruction restarts.
+  Thread->CurrentFrame->State.dr6 = 0;
+  Thread->CurrentFrame->DebugWatchHit = 0;
+  if (const uint32_t Flags = HostFault ? FEX::Windows::MXCSRFlagsForFloatException(GuestException.ExceptionCode) : 0) {
+    // An unmasked SSE exception trapped on the host (the trap enables follow the guest's MXCSR masks in JIT code). x86
+    // sets the flag in MXCSR, and 32-bit Windows reports every SIMD floating-point exception as
+    // STATUS_FLOAT_MULTIPLE_TRAPS (measured on Windows Server 2022 and 2025; x64 programs get the specific code).
+    reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters)->MxCsr |= Flags;
+    GuestException.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
+    GuestException.NumberParameters = 0;
+  }
+  // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+
+  Context::UnlockJITContext();
+  NtRaiseException(&GuestException, GetTLS().EntryContext(), FirstChance);
   return false;
 }
 

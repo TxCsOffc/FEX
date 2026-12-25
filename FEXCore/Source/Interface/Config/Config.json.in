@@ -69,6 +69,8 @@
           "DISABLEAVX": "disableavx",
           "ENABLEAFP": "enableafp",
           "DISABLEAFP": "disableafp",
+          "ENABLEFLOATEXCEPTIONS": "enablefloatexceptions",
+          "DISABLEFLOATEXCEPTIONS": "disablefloatexceptions",
           "ENABLELRCPC": "enablelrcpc",
           "DISABLELRCPC": "disablelrcpc",
           "ENABLELRCPC2": "enablelrcpc2",

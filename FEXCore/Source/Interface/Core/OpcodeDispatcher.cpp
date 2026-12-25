@@ -2986,7 +2986,7 @@ void OpDispatchBuilder::AAMOp(OpcodeArgs) {
   auto Imm8 = Constant(Op->Src[0].Literal() & 0xFF);
   Ref Quotient = _AllocateGPR(true);
   Ref Remainder = _AllocateGPR(true);
-  _UDiv(OpSize::i64Bit, AL, Invalid(), Imm8, Quotient, Remainder);
+  _UDiv(OpSize::i64Bit, AL, Invalid(), Imm8, 8, Quotient, Remainder);
   auto Res = _AddShift(OpSize::i64Bit, Remainder, Quotient, ShiftType::LSL, 8);
   StoreGPRRegister(X86State::REG_RAX, Res, OpSize::i16Bit);
 
@@ -3308,8 +3308,10 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
 
   const auto Size = OpSizeFromSrc(Op);
   const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
+  const bool PerElement = Repeat && RepeatPerElement();
+  Ref RepeatDone = PerElement ? RepeatElementBegin() : nullptr;
 
-  if (!Repeat) {
+  if (!Repeat || PerElement) {
     // Src is used only for a store of the same size so allow garbage
     Ref Src = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
 
@@ -3326,6 +3328,9 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
     // Offset the pointer
     Ref TailDest = LoadGPRRegister(X86State::REG_RDI);
     StoreGPRRegister(X86State::REG_RDI, OffsetByDir(TailDest, IR::OpSizeToSize(Size)));
+    if (PerElement) {
+      RepeatElementEnd(Op, RepeatDone);
+    }
   } else {
     // FEX doesn't support partial faulting REP instructions.
     // Converting this to a `MemSet` IR op optimizes this quite significantly in our codegen.
@@ -3353,8 +3358,11 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
 
   // RA now can handle these to be here, to avoid DF accesses
   const auto Size = OpSizeFromSrc(Op);
+  const bool Repeat = (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) != 0;
+  const bool PerElement = Repeat && RepeatPerElement();
+  Ref RepeatDone = PerElement ? RepeatElementBegin() : nullptr;
 
-  if (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) {
+  if (Repeat && !PerElement) {
     auto SrcAddr = LoadGPRRegister(X86State::REG_RSI);
     auto DstAddr = LoadGPRRegister(X86State::REG_RDI);
     auto Counter = LoadGPRRegister(X86State::REG_RCX);
@@ -3404,6 +3412,9 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
 
     StoreGPRRegister(X86State::REG_RSI, RSI);
     StoreGPRRegister(X86State::REG_RDI, RDI);
+    if (PerElement) {
+      RepeatElementEnd(Op, RepeatDone);
+    }
   }
 }
 
@@ -3521,8 +3532,20 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         NZCVDirty = false;
         InnerJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
 
-        // Jump back to the start if we have more work to do
-        SetTrueJumpTarget(InnerJump, LoopHeader);
+        // Jump back to the start if we have more work to do; with data breakpoints the next element is the next
+        // execution, with the flags of this compare (the loop computes them only after its last one)
+        if (RepeatPerElement()) {
+          auto Again = CreateNewCodeBlockAfter(GetCurrentBlock());
+          SetTrueJumpTarget(InnerJump, Again);
+          SetCurrentCodeBlock(Again);
+          StartNewBlock();
+          auto Src1 = LoadGPR(Core::CPUState::PF_AS_GREG);
+          auto Src2 = LoadGPR(Core::CPUState::AF_AS_GREG);
+          CalculateFlags_SUB(OpSizeFromSrc(Op), Src2, Src1);
+          RepeatElementExit(Op);
+        } else {
+          SetTrueJumpTarget(InnerJump, LoopHeader);
+        }
       }
 
       // Make sure to start a new block after ending this one
@@ -3581,7 +3604,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
     // Calculate flags early. because end of block
     CalculateDeferredFlags();
 
-    ForeachDirection([this, Size, AddrSize](int32_t PtrDir) {
+    ForeachDirection([this, Op, Size, AddrSize](int32_t PtrDir) {
       // XXX: Theoretically LODS could be optimized to
       // RSI += {-}(RCX * Size)
       // RAX = [RSI - Size]
@@ -3634,8 +3657,12 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
           StoreGPRRegister(X86State::REG_RSI, TailDest_RSI, AddrSize);
         }
 
-        // Jump back to the start, we have more work to do
-        Jump(LoopStart);
+        // Jump back to the start, we have more work to do; with data breakpoints the next element is the next execution
+        if (RepeatPerElement()) {
+          RepeatElementExit(Op);
+        } else {
+          Jump(LoopStart);
+        }
       }
       // Make sure to start a new block after ending this one
       auto LoopEnd = CreateNewCodeBlockAfter(LoopTail);
@@ -3732,8 +3759,16 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
         CalculateDeferredFlags();
         InternalCondJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
 
-        // Jump back to the start if we have more work to do
-        SetTrueJumpTarget(InternalCondJump, LoopStart);
+        // Jump back to the start if we have more work to do; with data breakpoints the next element is the next execution
+        if (RepeatPerElement()) {
+          auto Again = CreateNewCodeBlockAfter(GetCurrentBlock());
+          SetTrueJumpTarget(InternalCondJump, Again);
+          SetCurrentCodeBlock(Again);
+          StartNewBlock();
+          RepeatElementExit(Op);
+        } else {
+          SetTrueJumpTarget(InternalCondJump, LoopStart);
+        }
       }
       // Make sure to start a new block after ending this one
       auto LoopEnd = CreateNewCodeBlockAfter(LoopTail);
@@ -3820,7 +3855,7 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
   if (Size == OpSize::i8Bit) {
     Ref Src1 = LoadGPRRegister(X86State::REG_RAX, OpSize::i16Bit);
 
-    _UDiv(OpSize::i16Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
+    _UDiv(OpSize::i16Bit, Src1, Invalid(), Divisor, 8, Quotient, Remainder);
 
     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
@@ -3829,7 +3864,7 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
     Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
     Ref Src2 = LoadGPRRegister(X86State::REG_RDX);
 
-    _UDiv(Size, Src1, Src2, Divisor, Quotient, Remainder);
+    _UDiv(Size, Src1, Src2, Divisor, IR::OpSizeAsBits(Size), Quotient, Remainder);
 
     if (Size == OpSize::i32Bit) {
       Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
@@ -3867,7 +3902,7 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
     Src1 = _Sbfe(OpSize::i64Bit, 16, 0, Src1);
     Divisor = _Sbfe(OpSize::i64Bit, 8, 0, Divisor);
 
-    _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
+    _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, 8, Quotient, Remainder);
 
     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
@@ -3876,7 +3911,7 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
     Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
     Ref Src2 = LoadGPRRegister(X86State::REG_RDX);
 
-    _Div(Size, Src1, Src2, Divisor, Quotient, Remainder);
+    _Div(Size, Src1, Src2, Divisor, IR::OpSizeAsBits(Size), Quotient, Remainder);
 
     if (Size == OpSize::i32Bit) {
       Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);

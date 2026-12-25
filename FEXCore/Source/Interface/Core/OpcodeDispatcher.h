@@ -12,6 +12,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/IR/IR.h>
 
 #include <FEXCore/Utils/LogManager.h>
@@ -200,6 +201,46 @@ public:
     auto Cond = Set ? CondClass::TSTNZ : CondClass::TSTZ;
     return _CondJump(Src, InlineConst, InvalidNode, InvalidNode, Cond, OpSize::iInvalid, false);
   }
+  // Debug registers (X86State::DebugBreakpoints): an instruction breakpoint at this instruction, which starts a block
+  void DebugBreakpointCheck(const FEXCore::X86Tables::DecodedOp& Op, uint8_t Mask) {
+    _DebugBreakpoint(GetRelocatedPC(Op, -Op->InstSize), Mask);
+  }
+  // With data breakpoints a REP string instruction runs one element per execution (see RepeatElementBegin)
+  bool RepeatPerElement() const {
+    return Thread->DebugBreakpoints.NumWatch != 0;
+  }
+  // With data breakpoints a REP string instruction runs one element per execution, so that a hit traps after that
+  // element with RIP still at the instruction and RCX the count left, as on x86. Begin skips the body when RCX is 0
+  // and returns the block after the instruction; End decrements RCX and leaves to the same instruction while it is
+  // not 0, then continues in that block. RepeatElementExit is the leave for loops that decrement RCX themselves.
+  Ref RepeatElementBegin() {
+    Ref Counter = LoadGPRRegister(X86State::REG_RCX);
+    auto Jump = CondJump(Counter, CondClass::EQ);
+    auto Body = CreateNewCodeBlockAfter(GetCurrentBlock());
+    auto Done = CreateNewCodeBlockAfter(Body);
+    SetTrueJumpTarget(Jump, Done);
+    SetFalseJumpTarget(Jump, Body);
+    SetCurrentCodeBlock(Body);
+    StartNewBlock();
+    return Done;
+  }
+  void RepeatElementEnd(const FEXCore::X86Tables::DecodedOp& Op, Ref Done) {
+    Ref Counter = Sub(OpSize::i64Bit, LoadGPRRegister(X86State::REG_RCX), 1);
+    StoreGPRRegister(X86State::REG_RCX, Counter);
+    auto Jump = CondJump(Counter);
+    auto Again = CreateNewCodeBlockAfter(GetCurrentBlock());
+    SetTrueJumpTarget(Jump, Again);
+    SetFalseJumpTarget(Jump, Done);
+    SetCurrentCodeBlock(Again);
+    StartNewBlock();
+    RepeatElementExit(Op);
+    SetCurrentCodeBlock(Done);
+    StartNewBlock();
+  }
+  void RepeatElementExit(const FEXCore::X86Tables::DecodedOp& Op) {
+    ExitFunction(_InlineEntrypointOffset(GetGPROpSize(), Op->PC - Entry));
+  }
+
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint = BranchHint::None) {
     FlushRegisterCache();
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
@@ -756,6 +797,9 @@ public:
   void X87FLDCW(OpcodeArgs);
   void X87FNSAVE(OpcodeArgs);
   void X87FNSTENV(OpcodeArgs);
+  void X87FWAIT(OpcodeArgs);
+  void X87CheckPendingException(OpcodeArgs);
+  void X87UpdateErrorSummary(Ref FCW);
   void X87FNSTSW(OpcodeArgs, bool DestRAX);
   void X87FRSTOR(OpcodeArgs);
   void X87FSTCW(OpcodeArgs);
@@ -771,13 +815,14 @@ public:
     FLAGS_X87,
     FLAGS_RFLAGS,
   };
-  void FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, FCOMIFlags WhichFlags, bool PopTwice);
+  // Quiet: FUCOM, FUCOMP, FUCOMPP, FUCOMI, FUCOMIP, which raise invalid only for a signalling NaN
+  void FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, FCOMIFlags WhichFlags, bool PopTwice, bool Quiet);
 
   // F64 X87 Ops
   void FADDF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpResult ResInST0);
   void FBLDF64(OpcodeArgs);
   void FBSTPF64(OpcodeArgs);
-  void FCOMIF64(OpcodeArgs, IR::OpSize width, bool Integer, FCOMIFlags whichflags, bool poptwice);
+  void FCOMIF64(OpcodeArgs, IR::OpSize width, bool Integer, FCOMIFlags whichflags, bool poptwice, bool Quiet);
   void FDIVF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpResult ResInST0);
   void FILDF64(OpcodeArgs);
   void FISTF64(OpcodeArgs, bool Truncate);
@@ -797,7 +842,7 @@ public:
   void XSaveOp(OpcodeArgs);
 
   void PAlignrOp(OpcodeArgs);
-  void UCOMISxOp(OpcodeArgs, IR::OpSize ElementSize);
+  void UCOMISxOp(OpcodeArgs, IR::OpSize ElementSize, bool Signalling);
   void LDMXCSR(OpcodeArgs);
   void STMXCSR(OpcodeArgs);
 
@@ -1042,7 +1087,7 @@ public:
   void AVX128_VPACKUS(OpcodeArgs, IR::OpSize ElementSize);
   Ref AVX128_PSIGNImpl(IR::OpSize ElementSize, Ref Src1, Ref Src2);
   void AVX128_VPSIGN(OpcodeArgs, IR::OpSize ElementSize);
-  void AVX128_UCOMISx(OpcodeArgs, IR::OpSize ElementSize);
+  void AVX128_UCOMISx(OpcodeArgs, IR::OpSize ElementSize, bool Signalling);
   void AVX128_VectorScalarInsertALU(OpcodeArgs, FEXCore::IR::IROps IROp, IR::OpSize ElementSize);
   void AVX128_VFCMP(OpcodeArgs, IR::OpSize ElementSize);
   void AVX128_InsertScalarFCMP(OpcodeArgs, IR::OpSize ElementSize);
@@ -1384,7 +1429,7 @@ protected:
       /* On AFP platforms, becomes fmin/fmax and preserves NZCV. Otherwise
        * becomes fcmp and clobbers.
        */
-      if (CTX->HostFeatures.SupportsAFP) {
+      if (CTX->HostFeatures.SupportsAFP && !FEXCore::Context::HbLazyAFP) {
         return;
       }
       break;
@@ -2342,10 +2387,10 @@ private:
   }
 
   // Compares two floats and sets flags for a COMISS instruction
-  void Comiss(IR::OpSize ElementSize, Ref Src1, Ref Src2) {
-    // First, set flags according to Arm FCMP.
+  void Comiss(IR::OpSize ElementSize, Ref Src1, Ref Src2, bool Signalling = false) {
+    // First, set flags according to Arm FCMP (FCMPE for COMISS, which signals on a quiet NaN).
     HandleNZCVWrite();
-    _FCmp(ElementSize, Src1, Src2);
+    _FCmp(ElementSize, Src1, Src2, Signalling);
     CFInverted = false;
     ComissFlags();
   }

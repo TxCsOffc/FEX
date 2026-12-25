@@ -70,10 +70,17 @@ inline void VirtualFree(void* Ptr, size_t Size) {
   ::VirtualFree(Ptr, 0, MEM_RELEASE);
 }
 
+// Highball (2026-10-19): set by the ARM64EC frontend with HB_FEX_HOST_ZERO=1; zeroes the range in one host call and
+// returns true, or false for the ntdll path (protection it does not handle, no unix library entry)
+FEX_DEFAULT_VISIBILITY extern bool (*HbZeroPagesHook)(void* Ptr, size_t Size, uint32_t WinProt);
+
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   // Zero the page-aligned region, preserving permissions.
   MEMORY_BASIC_INFORMATION Info;
   ::VirtualQuery(Ptr, &Info, sizeof(Info));
+  if (HbZeroPagesHook && Info.State == MEM_COMMIT && HbZeroPagesHook(Ptr, Size, Info.Protect)) {
+    return;
+  }
   ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
   if (Recommit) {
     ::VirtualAlloc(Ptr, Size, MEM_COMMIT, Info.Protect);

@@ -1018,6 +1018,25 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
   orr(EmitSize, Quotient, Remainder, Quotient, ARMEmitter::ShiftType::LSL, 32);
 }
 
+// Guest divide error (#DE) checks for DIV/IDIV when HostFeatures::EmitDivideTraps is set. They never touch NZCV:
+// the guest flags may live there and a faulting DIV leaves them unchanged. A failing check branches to a brk that
+// the frontend turns into the guest exception (X86State::DIVIDE_TRAP_*), with the guest registers still holding
+// their values from before the instruction.
+struct DivTraps {
+  ARMEmitter::ForwardLabel Zero {};
+  ARMEmitter::ForwardLabel Overflow {};
+};
+
+static void EmitDivTraps(Arm64JITCore* Core, DivTraps& Traps) {
+  ARMEmitter::ForwardLabel Done {};
+  (void)Core->b(&Done);
+  (void)Core->Bind(&Traps.Zero);
+  Core->brk(X86State::DIVIDE_TRAP_ZERO);
+  (void)Core->Bind(&Traps.Overflow);
+  Core->brk(X86State::DIVIDE_TRAP_OVERFLOW);
+  (void)Core->Bind(&Done);
+}
+
 DEF_OP(Div) {
   auto Op = IROp->C<IR::IROp_Div>();
   const auto OpSize = IROp->Size;
@@ -1027,8 +1046,24 @@ DEF_OP(Div) {
   auto Lower = GetReg(Op->Lower);
   auto Divisor = GetReg(Op->Divisor);
 
+  const bool Trap = Op->TrapBits && CTX->HostFeatures.EmitDivideTraps;
+  DivTraps Traps;
+  if (Trap) {
+    // The divisor is only valid in its low TrapBits bits for a 32-bit divide (the frontend allows garbage above).
+    (void)cbz(Op->TrapBits == 64 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Divisor, &Traps.Zero);
+  }
+
   if (Op->Upper.IsInvalid()) {
     const auto EmitSize = ConvertSize(IROp);
+
+    if (Trap && IR::OpSizeAsBits(OpSize) == Op->TrapBits && OpSize >= IR::OpSize::i32Bit) {
+      // Upper was a sign extension of Lower (dropped by RA): only MIN / -1 overflows
+      const uint64_t Min = OpSize == IR::OpSize::i64Bit ? 0x8000'0000'0000'0000ULL : 0x8000'0000ULL;
+      eor(EmitSize, TMP1, Lower, Min);
+      add(EmitSize, TMP2, Divisor, 1);
+      orr(EmitSize, TMP1, TMP1, TMP2);
+      (void)cbz(EmitSize, TMP1, &Traps.Overflow);
+    }
 
     if (OpSize == IR::OpSize::i8Bit) {
       sxtb(EmitSize, TMP1, Lower);
@@ -1045,7 +1080,17 @@ DEF_OP(Div) {
     }
 
     sdiv(EmitSize, Quotient, Lower, Divisor);
+    if (Trap && IR::OpSizeAsBits(OpSize) > Op->TrapBits) {
+      // IDIV r/m8: a 16-bit dividend divided as a 64-bit one, the quotient has to fit in TrapBits bits
+      LOGMAN_THROW_A_FMT(Op->TrapBits == 8, "Unexpected trap width {}", Op->TrapBits);
+      sxtb(ARMEmitter::Size::i64Bit, TMP3, Quotient);
+      eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, Quotient);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &Traps.Overflow);
+    }
     msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+    if (Trap) {
+      EmitDivTraps(this, Traps);
+    }
     return;
   }
 
@@ -1060,6 +1105,12 @@ DEF_OP(Div) {
     bfi(EmitSize, TMP1, Upper, 16, 16);
     sxth(EmitSize, TMP2, Divisor);
     sdiv(EmitSize, Quotient, TMP1, TMP2);
+    if (Trap) {
+      // 32-bit quotient of DX:AX, has to fit in 16 bits (covers INT32_MIN / -1 too)
+      sxth(EmitSize, TMP3, Quotient);
+      eor(EmitSize, TMP3, TMP3, Quotient);
+      (void)cbnz(EmitSize, TMP3, &Traps.Overflow);
+    }
     msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
     break;
   }
@@ -1069,6 +1120,12 @@ DEF_OP(Div) {
     bfi(EmitSize, TMP1, Upper, 32, 32);
     sxtw(TMP2, Divisor.W());
     sdiv(EmitSize, Quotient, TMP1, TMP2);
+    if (Trap) {
+      // 64-bit quotient of EDX:EAX, has to fit in 32 bits (covers INT64_MIN / -1 too)
+      sxtw(TMP3, Quotient.W());
+      eor(EmitSize, TMP3, TMP3, Quotient);
+      (void)cbnz(EmitSize, TMP3, &Traps.Overflow);
+    }
     msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
     break;
   }
@@ -1112,6 +1169,28 @@ DEF_OP(Div) {
       cmp(EmitSize, Divisor, 0);
       cneg(EmitSize, AbsDivisor, Divisor, ARMEmitter::Condition::CC_LT);
 
+      if (Trap) {
+        // The quotient does not fit in 64 bits (#DE)? |N| >= |D| * 2^63, one divisor later when the result is negative.
+        // Decided before EmitDivllu writes the outputs: the trap needs the guest registers as they were.
+        ARMEmitter::ForwardLabel Fits {};
+        ARMEmitter::ForwardLabel Overflows {};
+        (void)tbnz(AbsUpper, 63, &Overflows);
+        extr(EmitSize, TMP1, AbsUpper, AbsLower, 63);
+        cmp(EmitSize, TMP1, AbsDivisor);
+        (void)b(ARMEmitter::Condition::CC_LO, &Fits);
+        (void)b(ARMEmitter::Condition::CC_NE, &Overflows);
+        eor(EmitSize, TMP1, Upper, Divisor);
+        (void)tbz(TMP1, 63, &Overflows);
+        ubfx(EmitSize, TMP1, AbsLower, 0, 63);
+        cmp(EmitSize, TMP1, AbsDivisor);
+        (void)b(ARMEmitter::Condition::CC_LO, &Fits);
+        (void)Bind(&Overflows);
+        ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+        msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+        (void)b(&Traps.Overflow);
+        (void)Bind(&Fits);
+      }
+
       // Now do the unsigned divide.
       EmitDivllu(Quotient, Remainder, AbsUpper, AbsLower, AbsDivisor);
 
@@ -1133,6 +1212,13 @@ DEF_OP(Div) {
     (void)Bind(&Only64Bit);
     // 64-Bit only
     {
+      if (Trap) {
+        // INT64_MIN / -1
+        eor(EmitSize, TMP1, Lower, 0x8000'0000'0000'0000ULL);
+        add(EmitSize, TMP2, Divisor, 1);
+        orr(EmitSize, TMP1, TMP1, TMP2);
+        (void)cbz(EmitSize, TMP1, &Traps.Overflow);
+      }
       sdiv(EmitSize, Quotient, Lower, Divisor);
       msub(EmitSize, Remainder, Quotient, Divisor, Lower);
     }
@@ -1141,6 +1227,10 @@ DEF_OP(Div) {
     break;
   }
   default: LOGMAN_MSG_A_FMT("Unknown DIV Size: {}", OpSize); break;
+  }
+
+  if (Trap) {
+    EmitDivTraps(this, Traps);
   }
 }
 
@@ -1153,12 +1243,26 @@ DEF_OP(UDiv) {
   const auto Lower = GetReg(Op->Lower);
   const auto Divisor = GetReg(Op->Divisor);
 
+  const bool Trap = Op->TrapBits && CTX->HostFeatures.EmitDivideTraps;
+  DivTraps Traps;
+  if (Trap) {
+    (void)cbz(Op->TrapBits == 64 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Divisor, &Traps.Zero);
+  }
+
   // Each source is OpSize in size
   // So you can have up to a 128bit divide from x86-64=
   if (Op->Upper.IsInvalid()) {
     const auto EmitSize = ConvertSize(IROp);
     udiv(EmitSize, Quotient, Lower, Divisor);
+    if (Trap && IR::OpSizeAsBits(OpSize) > Op->TrapBits) {
+      // DIV r/m8 (AX / r/m8) and AAM: the quotient has to fit in TrapBits bits
+      lsr(EmitSize, TMP3, Quotient, Op->TrapBits);
+      (void)cbnz(EmitSize, TMP3, &Traps.Overflow);
+    }
     msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+    if (Trap) {
+      EmitDivTraps(this, Traps);
+    }
     return;
   }
 
@@ -1170,6 +1274,10 @@ DEF_OP(UDiv) {
     uxth(EmitSize, TMP1, Lower);
     bfi(EmitSize, TMP1, Upper, 16, 16);
     udiv(EmitSize, Quotient, TMP1, Divisor);
+    if (Trap) {
+      lsr(EmitSize, TMP3, Quotient, 16);
+      (void)cbnz(EmitSize, TMP3, &Traps.Overflow);
+    }
     msub(EmitSize, Remainder, Quotient, Divisor, TMP1);
     break;
   }
@@ -1182,6 +1290,10 @@ DEF_OP(UDiv) {
     mov(EmitSize, TMP1, Lower);
     bfi(EmitSize, TMP1, Upper, 32, 32);
     udiv(EmitSize, Quotient, TMP1, TMP2);
+    if (Trap) {
+      lsr(EmitSize, TMP3, Quotient, 32);
+      (void)cbnz(EmitSize, TMP3, &Traps.Overflow);
+    }
     msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
     break;
   }
@@ -1200,6 +1312,16 @@ DEF_OP(UDiv) {
     {
       mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
       str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+
+      if (Trap) {
+        // The quotient does not fit in 64 bits when RDX >= divisor (#DE); NZCV holds the guest's flags again at the trap
+        ARMEmitter::ForwardLabel Fits {};
+        cmp(EmitSize, Upper, Divisor);
+        (void)b(ARMEmitter::Condition::CC_LO, &Fits);
+        msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+        (void)b(&Traps.Overflow);
+        (void)Bind(&Fits);
+      }
 
       EmitDivllu(Quotient, Remainder, Upper, Lower, Divisor);
 
@@ -1224,6 +1346,10 @@ DEF_OP(UDiv) {
     break;
   }
   default: LOGMAN_MSG_A_FMT("Unknown LUDIV Size: {}", OpSize); break;
+  }
+
+  if (Trap) {
+    EmitDivTraps(this, Traps);
   }
 }
 
@@ -1680,7 +1806,11 @@ DEF_OP(FCmp) {
   ARMEmitter::VRegister Scalar1 = GetVReg(Op->Scalar1);
   ARMEmitter::VRegister Scalar2 = GetVReg(Op->Scalar2);
 
-  fcmp(EmitSubSize, Scalar1, Scalar2);
+  if (Op->Signalling) {
+    fcmpe(EmitSubSize, Scalar1, Scalar2);
+  } else {
+    fcmp(EmitSubSize, Scalar1, Scalar2);
+  }
 }
 
 } // namespace FEXCore::CPU

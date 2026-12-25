@@ -219,6 +219,12 @@
                 ],
         "DestSize": "OpSize::i32Bit"
       },
+      "GPR = GetFPExceptionFlags": {
+        "Desc": ["Reads the host FPSR cumulative exception bits remapped to the MXCSR status flag layout",
+                 "IE(0) DE(1) ZE(2) OE(3) UE(4) PE(5)"
+                ],
+        "DestSize": "OpSize::i32Bit"
+      },
 
       "SetRoundingMode GPR:$RoundMode, i1:$SetDAZ, GPR:$MXCSR": {
         "Desc": ["Sets the current rounding mode options for the thread"
@@ -323,6 +329,14 @@
       },
       "Break BreakDefinition:$Reason, GPR:$FaultAddress": {
         "HasSideEffects": true
+      },
+      "DebugBreakpoint GPR:$RIP, u8:$Mask": {
+        "HasSideEffects": true,
+        "Desc": ["An x86 instruction breakpoint at this instruction (DR0-DR3 enabled in DR7 with R/W = execute):",
+                 "sets the DR6 bits in Mask and raises #DB with RIP at the instruction, a fault before it runs.",
+                 "Only at a block start, where the guest state is all in CPUState. The resume flag of the context the",
+                 "thread continued with lets the instruction run once instead (CPUState::resume_flag_rip)."
+                ]
       },
       "CallbackReturn": {
         "HasSideEffects": true
@@ -1610,20 +1624,24 @@
         ]
       },
 
-      "GPR:$Quotient, GPR:$Remainder = Div OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
+      "GPR:$Quotient, GPR:$Remainder = Div OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor, u8:$TrapBits": {
         "Desc": ["Integer long signed division returning lower bits",
                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
-                 "If Upper is invalid, this is a non-long division."
+                 "If Upper is invalid, this is a non-long division.",
+                 "TrapBits, when not zero, is the width of the x86 quotient: with divide traps enabled the backend raises",
+                 "the guest's divide error for a zero divisor or a quotient that does not fit in TrapBits bits."
                 ],
         "DestSize": "Size",
         "HasSideEffects": true
       },
-      "GPR:$Quotient, GPR:$Remainder = UDiv OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
+      "GPR:$Quotient, GPR:$Remainder = UDiv OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor, u8:$TrapBits": {
         "Desc": ["Integer long unsigned division returning lower bits",
                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
-                 "If Upper is invalid, this is a non-long division."
+                 "If Upper is invalid, this is a non-long division.",
+                 "TrapBits, when not zero, is the width of the x86 quotient: with divide traps enabled the backend raises",
+                 "the guest's divide error for a zero divisor or a quotient that does not fit in TrapBits bits."
                 ],
         "DestSize": "Size",
         "HasSideEffects": true
@@ -1652,8 +1670,9 @@
         "DestSize": "DestElementSize"
       },
 
-      "FCmp OpSize:$ElementSize, FPR:$Scalar1, FPR:$Scalar2": {
+      "FCmp OpSize:$ElementSize, FPR:$Scalar1, FPR:$Scalar2, i1:$Signalling{false}": {
         "Desc": ["Does a scalar unordered compare and sets NZCV accordingly.",
+                 "Signalling: a quiet NaN operand also raises the invalid-operation exception (COMISS/COMISD).",
                  "NZCV follows Arm conventions, a separate AXFLAG instruction is required for x86",
                  "Ordering flag result is true if either float input is NaN"
                 ],

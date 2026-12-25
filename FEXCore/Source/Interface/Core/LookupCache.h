@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include "Interface/Context/Context.h"
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SHMStats.h>
@@ -12,7 +13,10 @@
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <stddef.h>
 #include <utility>
@@ -85,7 +89,56 @@ struct GuestToHostMap {
   struct BlockEntry {
     uint64_t HostCode;
     fextl::vector<uint64_t> CodePages;
+    // Highball smc-precise: the guest instruction bytes the block was decoded from, as [first, first + second); empty
+    // when unknown (a block from the disk cache), which the store replay treats as touching any store on its pages
+    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
+    // Highball smc-retire: hash of the bytes in Ranges when the block was compiled (XXH3), 0 when the block may not be
+    // reinstated (unknown bytes, or compiled for single steps, breakpoints or an instruction limit)
+    uint64_t CodeHash {};
   };
+
+  // Highball smc-retire: a block a write fault invalidated, kept so CompileBlock can reinstate its host code when the
+  // guest writes the same instruction bytes back (copy protections that decrypt a function, run it and encrypt it again
+  // made FEX translate the same code over and over). The host code stays valid: code buffers only grow, and this map
+  // goes away with its buffer. Slots are preallocated (no allocation in the fault path), GRAVE_WAYS per set of
+  // entry points, the oldest replaced first.
+  struct RetiredBlock {
+    uint64_t Address {}; // guest entry point, 0 when the slot is free
+    uint64_t HostCode {};
+    uint64_t CodeHash {};
+    uint64_t Stamp {};     // RetireClock when retired
+    uint64_t FirstPage {}; // CodePages' lowest and highest page numbers, for wide purges
+    uint64_t LastPage {};
+    fextl::vector<uint64_t> CodePages;
+    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
+  };
+  // Highball (2026-10-19): HB_FEX_SMC_GRAVE_SETS overrides the number of sets (default 4096)
+  size_t GraveSets = 4096;
+  static constexpr size_t GRAVE_WAYS = 4;
+  // Pages whose code was invalidated for any other reason (protection change, free, unmap, an untracked write) since a
+  // block's retirement: such a block is not reinstated even when its bytes match, since what it was compiled against
+  // (the executability of the pages it ends on) may have changed. One stamp per hash slot of pages; collisions only
+  // refuse more.
+  static constexpr size_t PURGE_SLOTS = 65536;
+  fextl::vector<RetiredBlock> Retired;
+  fextl::vector<uint64_t> PurgeStamps;
+  uint64_t RetireClock {};
+  // Highball (diagnosis, 2026-10-30): why retirement does not bring blocks back
+  uint64_t HbRetireNoHash {}; // RetireBlock refused: the block has no hash
+  uint64_t HbRetireOK {};     // blocks retired
+  uint64_t HbFindPurged {};   // FindRetired candidates refused for a purge after their retirement
+  uint64_t HbFindMiss {};     // FindRetired set had no entry with this address
+  uint64_t HbErased {};        // Erase calls that removed a live entry (v15)
+  uint64_t HbInvRangeCalls {}; // InvalidateRange calls (v15)
+  // Bumped by ClearCache: a reinstatement looked up before a clear is not committed after it
+  uint64_t ClearGeneration {};
+
+  size_t GraveSet(uint64_t Address) const {
+    return (Address * 0x9E3779B97F4A7C15ULL >> 32) % GraveSets;
+  }
+  static size_t PurgeSlot(uint64_t PageNumber) {
+    return (PageNumber * 0x9E3779B97F4A7C15ULL >> 40) % PURGE_SLOTS;
+  }
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
@@ -94,14 +147,17 @@ struct GuestToHostMap {
   GuestToHostMap();
 
   // Adds to Guest -> Host code mapping
-  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&) {
+  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
+                                    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges, uint64_t CodeHash,
+                                    const LookupCacheWriteLockToken&) {
     // This may replace an existing mapping
     // NOTE: Generally no previous entry should exist, however there is one exception:
     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
     return BlockList
-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
+      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()),
+                                             std::move(Ranges), CodeHash})
       .first->second;
   }
 
@@ -111,6 +167,13 @@ struct GuestToHostMap {
       return nullptr;
     }
     return &HostCode->second;
+  }
+  // Highball (diagnosis v14)
+  bool HbContains(uint64_t Address, const LookupCacheBaseLockToken&) const {
+    return BlockList.find(Address) != BlockList.end();
+  }
+  size_t HbSize() const {
+    return BlockList.size();
   }
 
   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
@@ -122,21 +185,176 @@ struct GuestToHostMap {
     }
 
     // Remove from BlockList
-    return BlockList.erase(Address) != 0;
+    const bool Removed = BlockList.erase(Address) != 0;
+    if (Removed) {
+      HbErased++;
+    }
+    return Removed;
   }
 
-  void InvalidateRange(uint64_t Start, uint64_t Length) {
+  // Retire (Highball smc-retire): the caller is a write fault on code, and blocks with a known CodeHash are kept for
+  // reinstatement instead of being dropped. Any other invalidation purges retired blocks on its pages.
+  void InvalidateRange(uint64_t Start, uint64_t Length, bool Retire = false) {
     auto lk = AcquireWriteLock();
+    HbInvRangeCalls++;
 
     auto lower = CodePages.lower_bound(Start >> 12);
     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
 
+    if (!Retire) {
+      PurgeRetired(Start, Length, lk);
+    }
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
+        if (Retire) {
+          RetireBlock(Entry, lk);
+        }
         Erase(Entry, lk);
       }
     }
     CodePages.erase(lower, upper);
+  }
+
+  // Moves a live block into its set's free or oldest slot (or refreshes the slot holding the same version). Only moves
+  // vectors: the slot's previous buffers are freed, nothing is allocated.
+  void RetireBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto it = BlockList.find(Address);
+    if (it != BlockList.end() && !it->second.CodeHash) {
+      HbRetireNoHash++;
+    }
+    if (it == BlockList.end() || !it->second.CodeHash || Retired.empty() || it->second.CodePages.empty()) {
+      return;
+    }
+    HbRetireOK++;
+    auto& Entry = it->second;
+    RetiredBlock* Set = &Retired[GraveSet(Address) * GRAVE_WAYS];
+    RetiredBlock* Slot = nullptr;
+    for (size_t w = 0; w < GRAVE_WAYS && !Slot; w++) {
+      if (Set[w].Address == Address && Set[w].CodeHash == Entry.CodeHash) {
+        Slot = &Set[w];
+      }
+    }
+    for (size_t w = 0; w < GRAVE_WAYS && !Slot; w++) {
+      if (!Set[w].Address) {
+        Slot = &Set[w];
+      }
+    }
+    if (!Slot) {
+      Slot = &Set[0];
+      for (size_t w = 1; w < GRAVE_WAYS; w++) {
+        if (Set[w].Stamp < Slot->Stamp) {
+          Slot = &Set[w];
+        }
+      }
+    }
+    Slot->Address = Address;
+    Slot->HostCode = Entry.HostCode;
+    Slot->CodeHash = Entry.CodeHash;
+    Slot->Stamp = ++RetireClock;
+    Slot->FirstPage = *std::min_element(Entry.CodePages.begin(), Entry.CodePages.end()) >> 12;
+    Slot->LastPage = *std::max_element(Entry.CodePages.begin(), Entry.CodePages.end()) >> 12;
+    Slot->CodePages = std::move(Entry.CodePages);
+    Slot->Ranges = std::move(Entry.Ranges);
+  }
+
+  void PurgeRetired(uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
+    if (Retired.empty() || !Length) {
+      return;
+    }
+    const uint64_t FirstPage = Start >> 12;
+    const uint64_t LastPage = (Start + Length - 1) >> 12;
+    if (LastPage - FirstPage < PURGE_SLOTS) {
+      const uint64_t Stamp = ++RetireClock;
+      for (uint64_t Page = FirstPage; Page <= LastPage; Page++) {
+        PurgeStamps[PurgeSlot(Page)] = Stamp;
+      }
+    } else {
+      for (auto& R : Retired) {
+        if (R.Address && R.FirstPage <= LastPage && FirstPage <= R.LastPage) {
+          R.Address = 0;
+        }
+      }
+    }
+  }
+
+  // Copies out the retired versions of Address that no purge has touched since their retirement. Returns how many.
+  size_t FindRetired(uint64_t Address, RetiredBlock* Out, const LookupCacheBaseLockToken&) const {
+    if (Retired.empty()) {
+      return 0;
+    }
+    const RetiredBlock* Set = &Retired[GraveSet(Address) * GRAVE_WAYS];
+    size_t Count = 0;
+    bool Seen = false;
+    for (size_t w = 0; w < GRAVE_WAYS; w++) {
+      const auto& R = Set[w];
+      if (R.Address != Address) {
+        continue;
+      }
+      Seen = true;
+      bool Purged = false;
+      for (auto Page : R.CodePages) {
+        Purged |= PurgeStamps[PurgeSlot(Page >> 12)] > R.Stamp;
+      }
+      if (!Purged) {
+        Out[Count++] = R;
+      } else {
+        const_cast<GuestToHostMap*>(this)->HbFindPurged++;
+      }
+    }
+    if (!Seen) {
+      const_cast<GuestToHostMap*>(this)->HbFindMiss++;
+    }
+    return Count;
+  }
+
+  // Whether Page holds live translated code (and so is protected already): no protection changes to reinstate there
+  bool PageHoldsCode(uint64_t Page, const LookupCacheBaseLockToken&) const {
+    auto it = CodePages.find(Page >> 12);
+    return it != CodePages.end() && !it->second.empty();
+  }
+
+  void DropRetired(uint64_t Address, uint64_t CodeHash, const LookupCacheWriteLockToken&) {
+    if (Retired.empty()) {
+      return;
+    }
+    RetiredBlock* Set = &Retired[GraveSet(Address) * GRAVE_WAYS];
+    for (size_t w = 0; w < GRAVE_WAYS; w++) {
+      if (Set[w].Address == Address && Set[w].CodeHash == CodeHash) {
+        Set[w].Address = 0;
+      }
+    }
+  }
+
+  // Highball smc-precise: marks in Mask (FEX_PAGE_SIZE entries, zeroed by the caller) the guest instruction bytes of
+  // every block compiled from Page, and returns whether [Start, Start + Length) overlaps any of them. A block whose
+  // bytes are unknown counts as an overlap, so the caller falls back to invalidating the page.
+  bool MarkPageCode(uint64_t Page, uint64_t Start, uint64_t Length, uint8_t* Mask, const LookupCacheReadLockToken&) const {
+    auto it = CodePages.find(Page >> 12);
+    if (it == CodePages.end()) {
+      return false;
+    }
+    bool Touches = false;
+    for (auto Address : it->second) {
+      auto bit = BlockList.find(Address);
+      if (bit == BlockList.end()) {
+        continue;
+      }
+      if (bit->second.Ranges.empty()) {
+        Touches = true;
+        continue;
+      }
+      for (const auto& [RStart, RLength] : bit->second.Ranges) {
+        if (RStart < Start + Length && Start < RStart + RLength) {
+          Touches = true;
+        }
+        const uint64_t First = std::max(RStart, Page);
+        const uint64_t Last = std::min(RStart + RLength, Page + FEXCore::Utils::FEX_PAGE_SIZE);
+        for (uint64_t a = First; a < Last; a++) {
+          Mask[a - Page] = 1;
+        }
+      }
+    }
+    return Touches;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -294,17 +512,31 @@ public:
   }
 
   // Adds to Guest -> Host code mapping
-  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode) {
+  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
+                       fextl::vector<std::pair<uint64_t, uint64_t>> Ranges = {}, uint64_t CodeHash = 0) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
     auto lk = Shared->AcquireWriteLock();
     LockTime.reset();
 
-    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
+    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, std::move(Ranges), CodeHash, lk);
 
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
     CacheBlockMapping(Address, Entry, true, lk);
+  }
+
+  // Highball smc-retire: puts a retired block back (its bytes verified by the caller) unless the map was cleared since
+  // the lookup that found it (Generation), and frees its slot. Returns whether it was put back.
+  bool ReinstateRetiredBlock(uint64_t Generation, const GuestToHostMap::RetiredBlock& R) {
+    auto lk = Shared->AcquireWriteLock();
+    if (Shared->ClearGeneration != Generation) {
+      return false;
+    }
+    const auto& Entry = Shared->AddBlockMapping(R.Address, R.CodePages, reinterpret_cast<void*>(R.HostCode), R.Ranges, R.CodeHash, lk);
+    Shared->DropRetired(R.Address, R.CodeHash, lk);
+    CacheBlockMapping(R.Address, Entry, true, lk);
+    return true;
   }
 
   // Invalidates L1/L2 for a given guest block
@@ -340,6 +572,18 @@ public:
 
   // Invalidates all L1/L2 entries for all guest block that intersect the given range
   bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
+    const uint64_t FirstPage = Start >> 12;
+    const uint64_t LastPage = (Start + Length - 1) >> 12;
+    if (CachePageFilterEnabled() && Length && LastPage >= FirstPage && LastPage - FirstPage < 8) {
+      bool PossiblyCached = false;
+      for (uint64_t Page = FirstPage; Page <= LastPage; ++Page) {
+        const uint64_t Bit = CachePageFilterBit(Page);
+        PossiblyCached |= (CachedPageFilter[Bit >> 6].load(std::memory_order_relaxed) & (1ULL << (Bit & 63))) != 0;
+      }
+      if (!PossiblyCached) {
+        return false;
+      }
+    }
     auto lk = Shared->AcquireWriteLock();
 
     auto lower = CachedCodePages.lower_bound(Start >> 12);
@@ -397,6 +641,10 @@ private:
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
     for (const auto& CodePage : Entry.CodePages) {
+      if (CachePageFilterEnabled()) {
+        const uint64_t Bit = CachePageFilterBit(CodePage >> 12);
+        CachedPageFilter[Bit >> 6].fetch_or(1ULL << (Bit & 63), std::memory_order_relaxed);
+      }
       CachedCodePages[CodePage >> 12].insert(Address);
     }
 
@@ -449,6 +697,26 @@ private:
     AllocateOffset = NewEnd;
     return PageMemory + NewBase;
   }
+
+  static bool CachePageFilterEnabled() {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_SMC_CACHE_FILTER");
+      return Setting && Setting[0] == '1';
+    }();
+    return Enabled;
+#else
+    return false;
+#endif
+  }
+
+  static uint64_t CachePageFilterBit(uint64_t Page) {
+    return (Page * 0x9E3779B97F4A7C15ULL) >> 48;
+  }
+
+  // Bits are set before publishing a cached page and never cleared during this cache's lifetime.
+  // Collisions and old pages can only request an unnecessary normal invalidation.
+  std::array<std::atomic<uint64_t>, 1024> CachedPageFilter {};
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;

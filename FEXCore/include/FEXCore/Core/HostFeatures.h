@@ -127,6 +127,9 @@ struct HostFeatures {
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};
+  // Integer DIV/IDIV raise the guest divide error (#DE) for a zero divisor or an overflowing quotient
+  // (AArch64 division never traps). Needs a frontend that maps X86State::DIVIDE_TRAP_* to its exception.
+  bool EmitDivideTraps {};
 
   // MIDR information
   // Also used for determining number of CPU cores for CPUID

@@ -75,10 +75,39 @@ $end_info$
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
+#include <cstring>
 #include <utility>
 #include <xxhash.h>
+#include <cstdlib>
+
+// x87 instructions that execute without checking for a pending unmasked exception (the FN* forms and FNOP);
+// every other x87 instruction and FWAIT delivers a pending #MF first
+static bool IsWaitingX87Instruction(const FEXCore::X86Tables::X86InstInfo* Info) {
+  using namespace FEXCore::X86Tables;
+  const bool InX87Table = (Info >= X87F80Ops.data() && Info < X87F80Ops.data() + X87F80Ops.size()) ||
+                          (Info >= X87F64Ops.data() && Info < X87F64Ops.data() + X87F64Ops.size());
+  if (!InX87Table || !Info->Name) {
+    return false;
+  }
+  static constexpr const char* NoWait[] = {"FNSTENV", "FNSTCW", "FNCLEX", "FNINIT", "FNSAVE", "FNSTSW", "FNOP"};
+  for (auto Name : NoWait) {
+    if (!strcmp(Info->Name, Name)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 namespace FEXCore::Context {
+void (*HbJitWriteFn)(bool Enable) = nullptr;
+bool HbLazyAFP = false;
+
+#ifdef ARCHITECTURE_arm64ec
+// Private profiling data, separate from the versioned shared statistics layout.
+// Rows retain their first thread owner; collisions discard diagnostics only.
+alignas(64) std::array<std::atomic<uint64_t>, 272> FastLegacyUDStats[256] {};
+std::atomic<uint64_t> FastLegacyUDStatsCollisions {};
+#endif
 ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   : HostFeatures {Features}
   , CPUID {this}
@@ -114,6 +143,13 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
 #endif
 
   DiskCache.Init(this);
+
+  // Highball (diagnosis): the repeat-compile table, only when the profile counters are on
+  if (const char* Stats = getenv("FEX_PROFILESTATS"); Stats && Stats[0] == '1') {
+    HbCompiledRips.resize(size_t {1} << 22);
+    HbCompiledMaps.resize(size_t {1} << 22);
+    HbCompiledHashes.resize(size_t {1} << 22);
+  }
 }
 
 struct GetFrameBlockInfoResult {
@@ -183,6 +219,98 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
 
   // Fallback to what is stored in the RIP currently.
   return Frame->State.rip;
+}
+
+bool ContextImpl::RestoreStringOpProgressFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs) {
+  // REP MOVS/STOS run as one loop over copies of RCX/RSI/RDI, which only change once it ends, so a fault part way
+  // through finds them at the first iteration. x86 reports the iteration that faulted and continues from there; a
+  // restart from the first one would redo an overlapping copy (memmove) from source bytes it already overwrote. The
+  // loop's destination pointer gives the iteration it reached: the faulting element, or the start of the faulting
+  // 32-byte block, which the continued instruction redoes (the block loops only run when |dst - src| >= 32).
+  const auto Frame = Thread->CurrentFrame;
+  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Frame);
+  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+  if (!InlineHeader || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size || (HostPC & 3)) {
+    return false;
+  }
+
+  const auto Access = CPU::DecodeStringLoopAccess(reinterpret_cast<const uint32_t*>(HostPC));
+  if (!Access) {
+    return false;
+  }
+
+  // The guest instruction: legacy prefixes (REP/REPNE required, no address size override), REX, then MOVS or STOS
+  auto& State = Frame->State;
+  const auto* Code = reinterpret_cast<const uint8_t*>(State.rip);
+  bool Rep = false, OpSize16 = false, RexW = false;
+  size_t i = 0;
+  for (; i < 14; ++i) {
+    const uint8_t Byte = Code[i];
+    if (Byte == 0xf2 || Byte == 0xf3) {
+      Rep = true;
+    } else if (Byte == 0x66) {
+      OpSize16 = true;
+    } else if (Byte != 0x26 && Byte != 0x2e && Byte != 0x36 && Byte != 0x3e && Byte != 0x64 && Byte != 0x65) {
+      break;
+    }
+  }
+  if ((Code[i] & 0xf0) == 0x40) {
+    RexW = Code[i] & 8;
+    ++i;
+  }
+  const uint8_t Opcode = Code[i];
+  if (!Rep || (Opcode != 0xa4 && Opcode != 0xa5 && Opcode != 0xaa && Opcode != 0xab)) {
+    return false;
+  }
+  const bool Movs = Opcode == 0xa4 || Opcode == 0xa5;
+  const uint64_t ElementSize = (Opcode & 1) ? (RexW ? 8 : OpSize16 ? 2 : 4) : 1;
+  if ((!Movs && !Access->Store) || (!Access->Block && Access->AccessSize != ElementSize)) {
+    return false;
+  }
+
+  const uint64_t Dst = HostGPRs[CPU::TMP2.Idx()];
+  const uint64_t Current = Access->Block && Access->Direction < 0 ? Dst + 32 - ElementSize : Dst;
+  auto& RCX = State.gregs[X86State::REG_RCX];
+  auto& RSI = State.gregs[X86State::REG_RSI];
+  auto& RDI = State.gregs[X86State::REG_RDI];
+  const uint64_t Done = Access->Direction > 0 ? Current - RDI : RDI - Current;
+  if (Done % ElementSize || Done / ElementSize > RCX) {
+    return false;
+  }
+
+  RCX -= Done / ElementSize;
+  RDI = Access->Direction > 0 ? RDI + Done : RDI - Done;
+  if (Movs) {
+    RSI = Access->Direction > 0 ? RSI + Done : RSI - Done;
+  }
+  return true;
+}
+
+void ContextImpl::SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t* DR, uint64_t DR7) {
+  auto& State = Thread->CurrentFrame->State;
+  // The bits Windows keeps: local enables, LE, R/W and LEN
+  DR7 &= X86State::DR7_LEGAL_MASK;
+  memcpy(State.dr, DR, sizeof(State.dr));
+  State.dr7 = DR7;
+
+  const auto Breakpoints = X86State::DebugBreakpoints::FromRegisters(State.dr, DR7);
+  if (Breakpoints == Thread->DebugBreakpoints) {
+    return;
+  }
+  const bool WasActive = Thread->DebugBreakpoints.Active();
+  Thread->DebugBreakpoints = Breakpoints;
+  Thread->CurrentFrame->DebugWatchHit = 0;
+
+  // Blocks compiled with the previous breakpoints are stale. Compiled code is shared between threads, so a thread
+  // with breakpoints moves to a code buffer of its own: no other thread runs its instrumented blocks and it runs
+  // no block compiled without them. It keeps that buffer afterwards (going back would start a new shared
+  // generation and flush every thread's cache).
+  if (Breakpoints.Active() && !WasActive) {
+    Thread->CPUBackend->SetPrivateCodeBuffer(true);
+    ClearCodeCache(Thread, true);
+  } else {
+    ClearCodeCache(Thread, false);
+  }
 }
 
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
@@ -258,7 +386,9 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
     EFLAGS |= 1 << X86State::RFLAG_DF_RAW_LOC;
   }
 
-  return EFLAGS;
+  // Only the architectural bits: flags[] also stores the packed NZCV at bytes 24-27, which the loop above shifted in.
+  // Bits 3, 5, 15 and 22-31 read as 0 on x86.
+  return EFLAGS & 0x003F7FD7;
 }
 
 void ContextImpl::ReconstructXMMRegisters(const FEXCore::Core::InternalThreadState* Thread, __uint128_t* XMM_Low, __uint128_t* YMM_High) {
@@ -497,6 +627,10 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
 
 void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
+  // Highball (diagnosis): code cache clears, in the native-undecodable slot (unused without the store replay)
+  if (Thread->ThreadStats) {
+    Thread->ThreadStats->AccumulatedSMCNativeUndec++;
+  }
 
   if (NewCodeBuffer) {
     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
@@ -519,6 +653,34 @@ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* 
 
 bool ContextImpl::CheckIfBlockIsCacheable(FEXCore::Core::InternalThreadState& Thread, uint64_t GuestRIP, uint64_t MaxInst) {
   return Thread.FrontendDecoder->CheckIfCacheable(Thread, reinterpret_cast<const uint8_t*>(GuestRIP), GuestRIP, MaxInst);
+}
+
+// Highball HB_FEX_SMC_INLINE: how many bytes an instruction that failed to decode is checked over when it starts a block on
+// an inline page: its legacy and REX prefixes, the opcode with its 0F, 0F 38 or 0F 3A escape, and one byte more (a
+// ModRM can make an opcode valid), kept within x86's 15 bytes and within the page (the next one may not be readable).
+uint64_t ContextImpl::HbInvalidInstLength(uint64_t Address) {
+  const uint64_t Available = std::min<uint64_t>(15, FEXCore::Utils::FEX_PAGE_SIZE - (Address & (FEXCore::Utils::FEX_PAGE_SIZE - 1)));
+  const auto* Bytes = reinterpret_cast<const uint8_t*>(Address);
+  uint64_t Length = 0;
+  while (Length < Available) {
+    const uint8_t Byte = Bytes[Length];
+    const bool Prefix = Byte == 0x66 || Byte == 0x67 || Byte == 0xF0 || Byte == 0xF2 || Byte == 0xF3 || Byte == 0x2E || Byte == 0x36 ||
+                        Byte == 0x3E || Byte == 0x26 || Byte == 0x64 || Byte == 0x65 || (Config.Is64BitMode && (Byte & 0xF0) == 0x40);
+    if (!Prefix) {
+      break;
+    }
+    Length++;
+  }
+  if (Length < Available) {
+    const uint8_t Opcode = Bytes[Length++];
+    if (Opcode == 0x0F && Length < Available) {
+      const uint8_t Escape = Bytes[Length++];
+      if ((Escape == 0x38 || Escape == 0x3A) && Length < Available) {
+        Length++;
+      }
+    }
+  }
+  return std::min(Available, Length + 1);
 }
 
 ContextImpl::GenerateIRResult
@@ -552,6 +714,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
     const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
     const auto& CodeBlocks = BlockInfo->Blocks;
+    // Highball HB_FEX_SMC_INLINE: a unit touching a page that is not write-protected checks its bytes as it runs
+    const bool HbInlineUnit = SMCInlineEnabled() && HbTouchesInlinePage(BlockInfo->CodePages);
 
     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
@@ -604,6 +768,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       }
 
       uint64_t BlockInstructionsLength {};
+      // Highball HB_FEX_SMC_INLINE: the previous instruction wrote guest memory, so the rest of the block is checked
+      bool HbCheckAfterWrite = false;
       for (size_t i = 0; i < InstsInBlock; ++i) {
         uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
         const FEXCore::X86Tables::X86InstInfo* TableInfo {nullptr};
@@ -640,19 +806,36 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // that more explicitly later.
         Thread->OpDispatcher->FlushRegisterCache(true);
 
-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+        // An unmasked SSE/AVX exception traps on the host in the middle of the instruction's code and the fault's RIP
+        // is reconstructed from these markers, so every XMM instruction gets one when the traps can be armed
+        const bool MayTrapFP = HostFeatures.SupportsFloatExceptions && TableInfo && (TableInfo->Flags & X86Tables::InstFlags::FLAGS_XMM_FLAGS);
+        if (ExtendedDebugInfo || MayTrapFP || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
-          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
-          auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+        // An instruction breakpoint (Thread->DebugBreakpoints) faults before the instruction runs, unless the context
+        // the thread resumed with had RF set for it (CPUState::resume_flag_rip). It is checked where a block starts and
+        // the guest state is all in CPUState: a block that reaches a breakpoint instruction ends before it.
+        if (const uint8_t Mask = Thread->DebugBreakpoints.ExecMaskAt(InstAddress)) {
+          if (i == 0) {
+            Thread->OpDispatcher->DebugBreakpointCheck(DecodedInfo, Mask);
+          } else {
+            Thread->OpDispatcher->ExitFunction(Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, InstAddress - GuestRIP));
+            break;
+          }
+        }
 
-          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
+        // Emits a check that the CheckLength guest bytes at CheckAddress still match what was decoded; on a mismatch the
+        // unit's entry is removed and the thread resumes at ResumeAddress through the dispatcher.
+        auto EmitCodeCheck = [&](uint64_t CheckAddress, uint64_t CheckLength, uint64_t ResumeAddress) {
+          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(CheckAddress);
+          auto CheckAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, CheckAddress - GuestRIP);
+
+          auto Value = FEXCore::Utils::crc32(ExistingCodePtr, CheckLength);
           auto CRC = WantsDiskCachePatching ?
-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CheckLength) :
                        Thread->OpDispatcher->Constant(Value);
-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
+          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, CheckAddressReg, CheckLength);
 
           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
 
@@ -665,7 +848,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
           // Generate a relocatable entry for invalidation purposes.
           auto EntryToInvalidate = Thread->OpDispatcher->_EntrypointOffset(GPRSize, 0);
-          auto NewRIP = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+          auto NewRIP = Thread->OpDispatcher->_EntrypointOffset(GPRSize, ResumeAddress - GuestRIP);
           // Invalidate and exit the function
           Thread->OpDispatcher->_ThreadRemoveCodeEntry(EntryToInvalidate, NewRIP);
 
@@ -674,7 +857,41 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->SetFalseJumpTarget(InvalidateCodeCond, NextOpBlock);
           Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
           Thread->OpDispatcher->StartNewBlock();
+        };
+
+        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
+          EmitCodeCheck(InstAddress, DecodedInfo->InstSize, InstAddress);
+        } else if (HbInlineUnit && i == 0) {
+          // Highball HB_FEX_SMC_INLINE: an inline unit checks each of its blocks once, where the block starts, over
+          // every byte the block runs. Checking every instruction, as SMCChecks=full does, made units on hot game code
+          // too large to compile quickly (FH6 menu, 2026-10-30: about 3.1 s of compile-lock waits per second in the
+          // hitch windows). A failed decode that starts a block is checked over HbInvalidInstLength; one after other
+          // instructions is not run by this block (it ends before it). A store that rewrites a later instruction of
+          // the running block is seen when the block next starts, as with write protection, whose fault also lets the
+          // running block finish.
+          uint64_t BlockBytes = 0;
+          for (uint64_t k = 0; k < InstsInBlock && Block.DecodedInstructions[k].InstSize; ++k) {
+            BlockBytes += Block.DecodedInstructions[k].InstSize;
+          }
+          if (!BlockBytes) {
+            BlockBytes = HbInvalidInstLength(Block.Entry);
+          }
+          for (uint64_t Offset = 0; Offset < BlockBytes; Offset += 255) {
+            EmitCodeCheck(Block.Entry + Offset, std::min<uint64_t>(255, BlockBytes - Offset), Block.Entry);
+          }
+        } else if (HbInlineUnit && HbCheckAfterWrite) {
+          // The instruction before wrote guest memory, maybe into this block's next instructions (code that patches
+          // the instruction it runs next): write protection catches that with a fault inside the block, so here the
+          // bytes still to run are checked again before the next instruction, resuming there if they changed.
+          uint64_t RestBytes = 0;
+          for (uint64_t k = i; k < InstsInBlock && Block.DecodedInstructions[k].InstSize; ++k) {
+            RestBytes += Block.DecodedInstructions[k].InstSize;
+          }
+          for (uint64_t Offset = 0; Offset < RestBytes; Offset += 255) {
+            EmitCodeCheck(InstAddress + Offset, std::min<uint64_t>(255, RestBytes - Offset), InstAddress);
+          }
         }
+        HbCheckAfterWrite = false;
 
         if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
           auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
@@ -692,7 +909,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           }
 
           Thread->OpDispatcher->SetForceTSO(ForceTSO);
+          if (IsWaitingX87Instruction(TableInfo)) {
+            Thread->OpDispatcher->X87CheckPendingException(DecodedInfo);
+          }
+          const uint64_t HbWritesBefore = Thread->OpDispatcher->GuestMemoryWrites;
           std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
+          HbCheckAfterWrite = HbInlineUnit && Thread->OpDispatcher->GuestMemoryWrites != HbWritesBefore;
           if (Thread->OpDispatcher->HadDecodeFailure()) {
             HadDispatchError = true;
           } else {
@@ -810,6 +1032,19 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   // Generate IR + Meta Info
   auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
     GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITInstructions, TotalInstructions);
+  if (Thread->FrontendDecoder->IsEntryWritable()) {
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITWritableInstructions, TotalInstructions);
+  }
+  if (Thread->FrontendDecoder->IsEntryHot()) {
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITHotCount, 1);
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITHotInstructions, TotalInstructions);
+  }
+  // Highball HB_FEX_SMC_INLINE: units compiled with code checks, in the hot-unit count (HB_FEX_SMC_HOT_MAXINST is unused
+  // with it); ThreadRemoveCodeEntryFromJit counts the failed checks in the hot-instruction slot
+  if (SMCInlineEnabled() && IRView && HbTouchesInlinePage(Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages)) {
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITHotCount, 1);
+  }
   if (!IRView) {
     Thread->FrontendDecoder->ValidateDisownedOrFree();
     Thread->OpDispatcher->ValidateDisownedOrFree();
@@ -873,10 +1108,34 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   FEXCORE_PROFILE_SCOPED("CompileBlock");
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
+  // A thread with data breakpoints runs one instruction per block: the check at every block start raises the trap of
+  // an access right after the instruction that made it, with the guest state exact (as for the trap flag)
+  if (Thread->DebugBreakpoints.NumWatch) {
+    MaxInst = 1;
+  }
+
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 
   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+  const uint64_t LockBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+  if (Thread->ThreadStats) {
+    Thread->ThreadStats->AccumulatedJITLockWaitTime += FEXCore::SHMStats::GetCycleCounter() - LockBegin;
+  }
+
+  // Highball HB_FEX_PRIVATE_CHURN (2026-10-30): a thread that keeps translating code in writable memory (FH6's copy
+  // protection rebuilds and reruns its code a few times a second, ~16,000 translations a second) moves to code buffers
+  // of its own once it passed the threshold. Its translations then fill and clear only its buffer, which it would
+  // translate again anyway, instead of filling the shared buffer every ~20 s and making every thread retranslate at
+  // once (170-460 ms stalls in FH6). Counted in the SIGBUS slot, unused on this path.
+  if (const uint64_t Threshold = HbPrivateChurnThreshold();
+      Threshold && Thread->CPUBackend->HbWritableCompiles >= Threshold && !Thread->CPUBackend->IsPrivateCodeBuffer()) {
+    Thread->CPUBackend->SetPrivateCodeBuffer(true);
+    ClearCodeCache(Thread, true);
+    if (Thread->ThreadStats) {
+      Thread->ThreadStats->AccumulatedSIGBUSCount++;
+    }
+  }
 
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
@@ -884,14 +1143,132 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     return HostCode;
   }
 
+#ifdef ARCHITECTURE_arm64ec
+  const bool FastUDEnabled = FastLegacyUDEnabled();
+  std::atomic<uint64_t>* FastUDStats = nullptr;
+  if (FastUDEnabled && Thread->ThreadStats) {
+    const uint64_t TID = Thread->ThreadStats->TID.load(std::memory_order_relaxed);
+    if (TID) {
+      auto& Row = FastLegacyUDStats[(TID >> 2) & 255];
+      uint64_t Owner = 0;
+      if (Row[0].compare_exchange_strong(Owner, TID, std::memory_order_relaxed) || Owner == TID) {
+        FastUDStats = Row.data();
+      } else {
+        FastLegacyUDStatsCollisions.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+  const auto CountFastUD = [FastUDStats](size_t Slot) {
+    if (FastUDStats) {
+      FastUDStats[Slot].fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  if (FastUDStats) {
+    CountFastUD(1);
+    if (MaxInst != 0) CountFastUD(2);
+    if (Thread->DebugBreakpoints.Active()) CountFastUD(3);
+    if (Frame->State.flags[X86State::RFLAG_TF_RAW_LOC]) CountFastUD(4);
+    if (HasCustomIRHandlers.load(std::memory_order_relaxed)) CountFastUD(5);
+  }
+  if (FastUDEnabled && MaxInst == 0 && !Thread->DebugBreakpoints.Active() &&
+      !Frame->State.flags[X86State::RFLAG_TF_RAW_LOC] && !CodeCache.IsGeneratingCache &&
+      !HasCustomIRHandlers.load(std::memory_order_relaxed)) {
+    const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    if (Range.Size && GuestRIP >= Range.Base && GuestRIP - Range.Base < Range.Size) {
+      const uint8_t Opcode = *reinterpret_cast<const uint8_t*>(GuestRIP);
+      CountFastUD(16 + Opcode);
+      const auto IsLegacyUD = [](uint8_t Byte) {
+        switch (Byte) {
+        case 0x06: case 0x07: case 0x0E:
+        case 0x16: case 0x17: case 0x1E: case 0x1F:
+        case 0x27: case 0x2F: case 0x37: case 0x3F:
+        case 0x60: case 0x61:
+          return true;
+        default:
+          return false;
+        }
+      };
+      const bool PrefixEnabled = FastPrefixUDEnabled();
+      bool PrefixedUD = false;
+      if (PrefixEnabled || FastUDStats) {
+        const uint64_t Available = Range.Size - (GuestRIP - Range.Base);
+        // Read only executable bytes and never exceed x86's 15-byte limit.
+        // Incomplete and overlong prefixes fall back to the ordinary decoder.
+        for (uint64_t Offset = 0; Offset < 15 && Offset < Available; ++Offset) {
+          const uint8_t Byte = *reinterpret_cast<const uint8_t*>(GuestRIP + Offset);
+          if ((Byte >= 0x40 && Byte <= 0x4F) || Byte == 0x26 || Byte == 0x2E ||
+              Byte == 0x36 || Byte == 0x3E || Byte == 0x64 || Byte == 0x65 ||
+              Byte == 0x66 || Byte == 0x67 || Byte == 0xF0 || Byte == 0xF2 || Byte == 0xF3) {
+            continue;
+          }
+          PrefixedUD = Offset != 0 && IsLegacyUD(Byte);
+          break;
+        }
+      }
+      if (PrefixedUD) CountFastUD(13);
+      if (IsLegacyUD(Opcode) || (PrefixEnabled && PrefixedUD)) {
+        CountFastUD(8);
+        if (PrefixedUD) CountFastUD(14);
+        // These legacy opcodes always fault in long mode, including with legacy
+        // or REX prefixes. Return through the ordinary dispatcher exception
+        // entry after this function releases its locks. Nothing is cached, so
+        // a handler which rewrites the instruction is decoded on its next use.
+        Frame->State.rip = GuestRIP;
+        // v18 (diagnosis): sdefer_t = guest #UD raised here without a translation
+        if (Thread->ThreadStats) {
+          Thread->ThreadStats->AccumulatedSMCDeferredResetTime++;
+        }
+        Frame->SynchronousFaultData = {
+          .FaultToTopAndGeneratedException = 1,
+          .Signal = Core::FAULT_SIGILL,
+          .TrapNo = 0,
+          .si_code = 0,
+          .err_code = 0,
+        };
+        return Frame->Pointers.GuestSignal_SynchronousFault;
+      } else {
+        CountFastUD(9);
+      }
+    } else {
+      CountFastUD(7);
+    }
+  }
+#endif
+
+  // Highball smc-retire: blocks compiled for single steps, breakpoints or an instruction limit are neither kept nor
+  // reinstated. Otherwise a block a write fault retired comes back untranslated when the guest wrote the same
+  // instruction bytes back (copy protections decrypt a function, run it and encrypt it again).
+  const bool Reinstatable =
+    MaxInst == 0 && !Thread->DebugBreakpoints.Active() && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+  if (Reinstatable) {
+    if (auto HostCode = ReinstateRetired(Thread, GuestRIP)) {
+      // Highball (diagnosis v13): oncode = reinstated
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresOnCode, 1);
+#ifdef ARCHITECTURE_arm64ec
+      CountFastUD(11);
+#endif
+      return HostCode;
+    }
+  }
+
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+#ifdef ARCHITECTURE_arm64ec
+  const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo();
+  if (!Decoded->Blocks.empty() && Decoded->Blocks.front().NumInstructions &&
+      !Decoded->Blocks.front().DecodedInstructions[0].InstSize) {
+    CountFastUD(15);
+  }
+#endif
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
   {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
-    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+    // Code carrying a thread's debug breakpoints is neither loaded from nor stored to the disk cache
+    if (!Thread->DebugBreakpoints.Active()) {
+      Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+    }
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
@@ -925,10 +1302,77 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheMissCount, 1);
   }
 
+  // See the SMC check below
+  bool SMCRecompiled = false;
+
+RecompileForSMC:
+#ifdef ARCHITECTURE_arm64ec
+  CountFastUD(10);
+#endif
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+  // Highball (diagnosis): a translation of an entry point compiled before (nsame) or a first one (ndiff). The table is
+  // written racily on purpose: a lost or torn slot only miscounts one compile.
+  // v18: HbSeen = this entry point was compiled before (by any thread); its bytes are compared below (undec/emu/float)
+  bool HbSeen = false;
+  size_t HbIndex = 0;
+  if (Thread->ThreadStats && !HbCompiledRips.empty()) {
+    HbIndex = (GuestRIP * 0x9E3779B97F4A7C15ULL) >> 42;
+    auto& Slot = HbCompiledRips[HbIndex];
+    if (Slot == GuestRIP) {
+      Thread->ThreadStats->AccumulatedSMCNativeSame++;
+      HbSeen = true;
+    } else {
+      Thread->ThreadStats->AccumulatedSMCNativeDiff++;
+      Slot = GuestRIP;
+    }
+    // v17: lastnpc = the address being compiled (absolute), pad = the map's size (absolute)
+    Thread->ThreadStats->SMCLastNativePc = GuestRIP;
+    Thread->ThreadStats->Padding = Thread->LookupCache->Shared->HbSize();
+  }
 
+  const uint64_t CompileBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
+  // v18 (diagnosis): the shape of the unit just compiled, absolute. dmiss = bytes decoded (16 bits) | instructions (8) |
+  // the first block's status (4) | blocks (4) | the last instruction's first two bytes (16) | the entry's first two bytes
+  // (16); dlookup = the entry's first eight bytes.
+  if (Thread->ThreadStats && Length) {
+    const auto* Info = Thread->FrontendDecoder->GetDecodedBlockInfo();
+    uint64_t LastPC = 0;
+    for (const auto& B : Info->Blocks) {
+      for (uint64_t i = 0; i < B.NumInstructions; i++) {
+        if (B.DecodedInstructions[i].InstSize && B.DecodedInstructions[i].PC >= LastPC) {
+          LastPC = B.DecodedInstructions[i].PC;
+        }
+      }
+    }
+    // v19: the reads stay inside the entry's page (the decoder read these bytes, the next page may be unmapped)
+    uint16_t First2 = 0, Last2 = 0;
+    uint64_t First8 = 0;
+    const uint64_t EntryRoom = FEXCore::Utils::FEX_PAGE_SIZE - (GuestRIP & (FEXCore::Utils::FEX_PAGE_SIZE - 1));
+    memcpy(&First8, reinterpret_cast<const void*>(GuestRIP), std::min<uint64_t>(EntryRoom, sizeof(First8)));
+    First2 = static_cast<uint16_t>(First8);
+    if (LastPC && (LastPC & (FEXCore::Utils::FEX_PAGE_SIZE - 1)) < FEXCore::Utils::FEX_PAGE_SIZE - 1) {
+      memcpy(&Last2, reinterpret_cast<const void*>(LastPC), sizeof(Last2));
+    }
+    const uint64_t Status = Info->Blocks.empty() ? 0xF : static_cast<uint64_t>(Info->Blocks.front().BlockStatus) & 0xF;
+    Thread->ThreadStats->AccumulatedDiskCacheMissCount = (std::min<uint64_t>(Length, 0xFFFF) << 48) |
+                                                         (std::min<uint64_t>(Info->TotalInstructionCount, 0xFF) << 40) |
+                                                         (Status << 36) | (std::min<uint64_t>(Info->Blocks.size(), 0xF) << 32) |
+                                                         (static_cast<uint64_t>(Last2) << 16) | First2;
+    Thread->ThreadStats->AccumulatedDiskCacheLookupTime = First8;
+  }
+  if (Thread->FrontendDecoder->IsEntryWritable()) {
+    Thread->CPUBackend->HbWritableCompiles++;
+  }
+  if (Thread->ThreadStats) {
+    const uint64_t Took = FEXCore::SHMStats::GetCycleCounter() - CompileBegin;
+    Thread->ThreadStats->AccumulatedJITCompileTime += Took;
+    if (Thread->FrontendDecoder->IsEntryWritable()) {
+      Thread->ThreadStats->AccumulatedJITWritableCount++;
+      Thread->ThreadStats->AccumulatedJITWritableTime += Took;
+    }
+  }
   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
   if (CodePtr == nullptr) {
     return 0;
@@ -991,15 +1435,54 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+    bool ProtectedNow = false;
+    // Highball HB_FEX_SMC_INLINE: GenerateIR made the same decision under the same shared lock, so the set is unchanged
+    const bool HbInlineUnit = SMCInlineEnabled() && HbTouchesInlinePage(BlockInfo->CodePages);
     for (auto CodePage : BlockInfo->CodePages) {
       if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+        if (HbInlineUnit && HbIsInlinePage(CodePage)) {
+          // Not write-protected: every block on it checks its own bytes
+          continue;
+        }
+        const uint64_t ProtectBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        if (Thread->ThreadStats) {
+          Thread->ThreadStats->AccumulatedJITProtectTime += FEXCore::SHMStats::GetCycleCounter() - ProtectBegin;
+        }
+        ProtectedNow = true;
       }
+    }
+
+    // A page whose SMC protection was put in place just now was decoded unprotected: another thread's writes could
+    // land between the decode and the protection without faulting, and the old instructions would stay compiled with
+    // nothing left to invalidate them. If the guest code changed, compile again: the protection is in place now, so a
+    // write either happened before the decode or faults and waits for this compilation to finish. Protecting before
+    // decoding would close the window too, but the writer then faults again on every recompile and can livelock.
+    bool RecheckFailedDecode = false;
+    if (RetireFaultBlocksEnabled()) {
+      for (const auto& Block : BlockInfo->Blocks) {
+        for (uint64_t i = 0; i < Block.NumInstructions; ++i) {
+          RecheckFailedDecode |= Block.DecodedInstructions[i].InstSize == 0;
+        }
+      }
+    }
+    // Failed decodes have no byte snapshot. Decode again after protection before
+    // permitting their instruction window to be hashed for reuse.
+    // An inline unit's checks were computed from memory after the decode: if the bytes moved in between, decode again
+    // so the checks and the translation describe the same bytes.
+    if (!SMCRecompiled && ((ProtectedNow && (RecheckFailedDecode || !Thread->FrontendDecoder->DecodedCodeUnchanged())) ||
+                           (HbInlineUnit && !Thread->FrontendDecoder->DecodedCodeUnchanged()))) {
+      SMCRecompiled = true;
+      // Highball (diagnosis v13): float = second passes (bytes moved during the compile)
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedFloatFallbackCount, 1);
+      Thread->CPUBackend->ClearRelocations();
+      Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+      goto RecompileForSMC;
     }
   }
 
   // Disk Cache
-  if (!CodeCache.IsGeneratingCache) {
+  if (!CodeCache.IsGeneratingCache && !Thread->DebugBreakpoints.Active()) {
     if (DiskCacheGuestCodeKey) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
       if (DebugData && DebugData->Relocations) {
@@ -1016,9 +1499,80 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
     }
   }
 
+  // Highball smc-precise: the instruction bytes this compilation decoded (consecutive instructions merged into ranges), so
+  // a write fault on one of its pages can tell a store into data from a store into code
+  fextl::vector<std::pair<uint64_t, uint64_t>> CodeRanges;
+  // Highball smc-retire: and their hash, which lets a retired copy of this block come back (0: it may not)
+  uint64_t CodeHash = 0;
+  if (NeedsAddGuestCodeRanges) {
+    bool FailedInstruction = false;
+    for (const auto& B : Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks) {
+      bool HasDecodedInstruction = false;
+      for (uint64_t i = 0; i < B.NumInstructions; i++) {
+        const auto& I = B.DecodedInstructions[i];
+        if (!I.InstSize) {
+          if (CompiledRangesEnabled() && HasDecodedInstruction) {
+            // GenerateIR exits before a failed decode following valid instructions.
+            // The next dispatcher lookup handles that PC, so those bytes are not a
+            // dependency of this prefix. CodePages still retains all decoded pages.
+#ifdef ARCHITECTURE_arm64ec
+            CountFastUD(12);
+#endif
+            break;
+          }
+          // Failed decodes normally cannot be reinstated because their byte window may be unreadable.
+          // The optional protected, page-contained window below remains invalidated like ordinary code.
+          bool CanHashFault = false;
+          if (RetireFaultBlocksEnabled() &&
+              (B.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
+               B.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) &&
+              (I.PC & (FEXCore::Utils::FEX_PAGE_SIZE - 1)) <= FEXCore::Utils::FEX_PAGE_SIZE - 64) {
+            const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, I.PC);
+            CanHashFault = Range.Writable && Range.Size >= 64 && I.PC >= Range.Base && I.PC - Range.Base <= Range.Size - 64;
+          }
+          // A whole readable, protected window also covers the decoder's special
+          // thunk payload. Boundary and fetch faults retain the original path.
+          CodeRanges.emplace_back(I.PC, CanHashFault ? 64 : 15);
+          FailedInstruction |= !CanHashFault;
+          continue;
+        }
+        HasDecodedInstruction = true;
+        if (!CodeRanges.empty() && CodeRanges.back().first + CodeRanges.back().second == I.PC) {
+          CodeRanges.back().second += I.InstSize;
+        } else {
+          CodeRanges.emplace_back(I.PC, I.InstSize);
+        }
+      }
+    }
+    // The pages are protected by now, so memory holds what was decoded unless a write landed before the protection
+    if (Reinstatable && !FailedInstruction && !CodeRanges.empty() && Thread->FrontendDecoder->DecodedCodeUnchanged()) {
+      CodeHash = HashCodeRanges(CodeRanges);
+      // Highball HB_FEX_SMC_INLINE: bit 0 records whether the block checks its own bytes (compiled for an inline page),
+      // the only kind ReinstateRetired may put back onto a page that is not write-protected
+      CodeHash = (CodeHash & ~1ULL) | (SMCInlineEnabled() && HbTouchesInlinePage(CodePages) ? 1 : 0);
+    }
+  }
+  // v18 (diagnosis): an entry point compiled before: undec = the same bytes as last time, emu = other bytes, float = not
+  // hashable now; the table keeps the latest hash (racy on purpose)
+  if (Thread->ThreadStats && !HbCompiledHashes.empty()) {
+    auto& HashSlot = HbCompiledHashes[HbIndex];
+    if (HbSeen) {
+      if (!CodeHash) {
+        Thread->ThreadStats->AccumulatedFloatFallbackCount++;
+      } else if (HashSlot == (CodeHash & ~1ULL)) {
+        Thread->ThreadStats->AccumulatedSMCStoresUndecoded++;
+      } else {
+        Thread->ThreadStats->AccumulatedSMCStoresEmulated++;
+      }
+    }
+    HashSlot = CodeHash & ~1ULL;
+  }
+
   // Insert to lookup cache
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, CodeRanges, CodeHash);
+    // Highball (diagnosis v13): same = entry points inserted
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresUnchanged, 1);
   }
 
   // Clear any relocations that might have been generated
@@ -1054,6 +1608,53 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
   return (uintptr_t)CodePtr;
 }
 
+void ContextImpl::HbEraseBlockEntries(uint64_t Entry, uint64_t Block) {
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  std::scoped_lock lk {CodeBufferListLock};
+  auto it = CodeBufferList.begin();
+  while (it != CodeBufferList.end()) {
+    if (auto Strong = it->lock()) {
+      auto wl = Strong->LookupCache->AcquireWriteLock();
+      Strong->LookupCache->Erase(Entry, wl);
+      if (Block != Entry) {
+        Strong->LookupCache->Erase(Block, wl);
+      }
+      it++;
+    } else {
+      it = CodeBufferList.erase(it);
+    }
+  }
+}
+
+bool ContextImpl::HbRemovePrivateBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) {
+  if (!Thread->CPUBackend->IsPrivateCodeBuffer()) {
+    return false;
+  }
+  // Highball (v20): the unit lives in this thread's private buffer, so only this thread's map, L1/L2 caches and
+  // call-return stack can refer to it. The shared lock keeps the exclusive invalidations out; the walk of every
+  // thread under the exclusive lock (RemoveBlockEntries) is what made a stub ring cost ~75 us per stale unit.
+  std::shared_lock lk(CodeInvalidationMutex);
+  if (!HbIsInlinePage(Entry)) {
+    return false;
+  }
+  {
+    auto wl = Thread->LookupCache->Shared->AcquireWriteLock();
+    Thread->LookupCache->Shared->Erase(Entry, wl);
+    if (Block != Entry) {
+      Thread->LookupCache->Shared->Erase(Block, wl);
+    }
+  }
+  Thread->FrontendDecoder->ResetExecutableRangeCache();
+  bool Cached = Thread->LookupCache->InvalidateCacheRange(Entry, 1);
+  if ((Block & FEXCore::Utils::FEX_PAGE_MASK) != (Entry & FEXCore::Utils::FEX_PAGE_MASK)) {
+    Cached |= Thread->LookupCache->InvalidateCacheRange(Block, 1);
+  }
+  if (Cached) {
+    ResetThreadCallRetStack(Thread);
+  }
+  return true;
+}
+
 void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
 
@@ -1070,6 +1671,135 @@ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
   }
 }
 
+// Highball smc-precise: MarkPageCode over every code buffer's map (as InvalidateCodeBuffersCodeRange), for the write fault
+// handler deciding whether a store into Page touches translated code. The caller holds CodeInvalidationMutex, so no
+// compilation adds blocks meanwhile.
+bool ContextImpl::SMCMarkPageCode(uint64_t Page, uint64_t Start, uint64_t Length, uint8_t* Mask) {
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  std::scoped_lock lk {CodeBufferListLock};
+  bool Touches = false;
+  auto it = CodeBufferList.begin();
+  while (it != CodeBufferList.end()) {
+    if (auto Strong = it->lock()) {
+      auto& Map = *Strong->LookupCache;
+      auto rlk = Map.AcquireReadLock();
+      Touches |= Map.MarkPageCode(Page, Start, Length, Mask, rlk);
+      it++;
+    } else {
+      it = CodeBufferList.erase(it);
+    }
+  }
+  return Touches;
+}
+
+// Highball smc-retire: InvalidateCodeBuffersCodeRange for a write fault on code. Blocks whose bytes are known are kept
+// aside in their map (GuestToHostMap::RetiredBlock) for ReinstateRetired.
+void ContextImpl::RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
+  FEXCORE_PROFILE_SCOPED("RetireCodeBuffersCodeRange");
+
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+  std::scoped_lock lk {CodeBufferListLock};
+  auto it = CodeBufferList.begin();
+  while (it != CodeBufferList.end()) {
+    if (auto Strong = it->lock()) {
+      Strong->LookupCache->InvalidateRange(Start, Length, true);
+      it++;
+    } else {
+      it = CodeBufferList.erase(it);
+    }
+  }
+}
+
+uint64_t ContextImpl::HashCodeRanges(std::span<const std::pair<uint64_t, uint64_t>> Ranges) {
+  uint64_t Hash = 0;
+  for (const auto& [Start, Size] : Ranges) {
+    Hash = XXH3_64bits_withSeed(reinterpret_cast<const void*>(Start), Size, Hash);
+  }
+  return Hash ? Hash : 1;
+}
+
+// Highball smc-retire: a retired block at GuestRIP in this thread's code buffer whose instruction bytes are back. The
+// caller holds CodeInvalidationMutex shared, so nothing retires or purges meanwhile. Its pages are protected again
+// before the bytes are hashed: a write after the protection faults and waits for this compilation to end, then
+// invalidates the reinstated block. Returns its host code, or 0 to translate.
+uintptr_t ContextImpl::ReinstateRetired(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+  // HB_FEX_SMC_REINSTATE (diagnosis, 2026-10-18): 0 keeps retiring blocks but never puts one back, 2 puts one back only
+  // where every page still holds live code, so reinstating changes no page protection; 1 (default) puts them back.
+  static const int Mode = [] {
+    const char* Env = getenv("HB_FEX_SMC_REINSTATE");
+    return Env && Env[0] ? atoi(Env) : 1;
+  }();
+  if (Mode == 0) {
+    return 0;
+  }
+  auto& Map = *Thread->LookupCache->Shared;
+  std::array<GuestToHostMap::RetiredBlock, GuestToHostMap::GRAVE_WAYS> Found;
+  size_t Count;
+  uint64_t Generation;
+  {
+    auto lk = Map.AcquireReadLock();
+    Count = Map.FindRetired(GuestRIP, Found.data(), lk);
+    Generation = Map.ClearGeneration;
+
+    if (Mode == 2) {
+      size_t Kept = 0;
+      for (size_t i = 0; i < Count; i++) {
+        bool AllLive = true;
+        for (auto Page : Found[i].CodePages) {
+          AllLive &= Map.PageHoldsCode(Page, lk);
+        }
+        if (AllLive) {
+          if (Kept != i) {
+            Found[Kept] = Found[i];
+          }
+          Kept++;
+        }
+      }
+      Count = Kept;
+    }
+  }
+  if (!Count) {
+    return 0;
+  }
+  if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
+    std::shared_lock lk(CustomIRMutex);
+    if (CustomIRHandlers.contains(GuestRIP)) {
+      return 0;
+    }
+  }
+
+  const std::array<uint64_t, 1> Entry {GuestRIP};
+  for (size_t i = 0; i < Count; i++) {
+    const auto& R = Found[i];
+    bool Executable = true;
+    for (auto Page : R.CodePages) {
+      Executable &= SyscallHandler->QueryGuestExecutableRange(Thread, Page).Size != 0;
+    }
+    // Highball HB_FEX_SMC_INLINE: onto a page that is not write-protected only a block that checks its own bytes (bit 0
+    // of its hash) may come back, and that page stays unprotected
+    const bool OnInline = SMCInlineEnabled() && HbTouchesInlinePage(R.CodePages);
+    if (!Executable || (OnInline && !(R.CodeHash & 1))) {
+      continue;
+    }
+    for (auto Page : R.CodePages) {
+      if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, Page, FEXCore::Utils::FEX_PAGE_SIZE) &&
+          !(OnInline && HbIsInlinePage(Page))) {
+        SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
+      }
+    }
+    if (((HashCodeRanges(R.Ranges) & ~1ULL) | (R.CodeHash & 1)) != R.CodeHash) {
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCRetiredMisses, 1);
+      continue;
+    }
+    if (!Thread->LookupCache->ReinstateRetiredBlock(Generation, R)) {
+      return 0;
+    }
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCBlocksReinstated, 1);
+    return R.HostCode;
+  }
+  return 0;
+}
+
 void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 
@@ -1080,13 +1810,40 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
 
+    if (CallRetEpochEnabled()) {
+      ResetThreadCallRetStack(Thread);
+      return;
+    }
+
+    if (HbCallRetSink && HbCallRetSink->Count < std::size(HbCallRetSink->Threads)) {
+      HbCallRetSink->Threads[HbCallRetSink->Count++] = Thread;
+      return;
+    }
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   }
 }
 
+void ContextImpl::ResetThreadCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
+  if (CallRetEpochEnabled()) {
+    std::atomic_ref(Thread->CurrentFrame->CallRetEpoch).fetch_add(1, std::memory_order_release);
+    return;
+  }
+  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+
 void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
-  static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedJITHotInstructions, 1);
+  auto* CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+  // Highball HB_FEX_SMC_INLINE_BLOCK_REMOVE (2026-10-30): a failed byte check on an inline page removes the failing unit's
+  // entry and the resuming block's entry (the JIT stored the resume address in State.rip), not the whole page: every
+  // block on such a page checks its own bytes, so the page's other blocks are still right. FH6's protection changes a
+  // few blocks per cycle on the pages that hold its whole job, and the page-wide removal made it translate the job
+  // again every cycle (~15,000 blocks a second).
+  if (CTX->SMCInlineBlockRemoveEnabled() && CTX->SyscallHandler->HbRemoveGuestBlockEntries(Frame->Thread, GuestRIP, Frame->State.rip)) {
+    return;
+  }
+  CTX->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
 }
 
 std::optional<CustomIRResult>
@@ -1199,3 +1956,9 @@ void ContextImpl::ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fe
   Thread->FrontendDecoder->SetExternalBranches(ExternalBranches);
 }
 } // namespace FEXCore::Context
+
+#ifdef _WIN32
+namespace FEXCore::Allocator {
+bool (*HbZeroPagesHook)(void* Ptr, size_t Size, uint32_t WinProt) = nullptr;
+}
+#endif

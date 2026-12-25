@@ -6,6 +6,8 @@ desc: Extracts instruction & block meta info, frontend multiblock logic
 $end_info$
 */
 
+#include <FEXCore/Utils/SpinWaitLock.h>
+#include <cstdlib>
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/OpcodeDispatcher.h"
@@ -176,6 +178,10 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     ReadByte();
   }
 #else
+  // Keep the instruction's bytes complete (DecodedCodeUnchanged)
+  if (ReadableSize == Size && InstructionSize + Size <= Instruction.size()) {
+    std::memcpy(&Instruction[InstructionSize], &Res, Size);
+  }
   SkipBytes(std::abs(ReadableSize));
 #endif
 
@@ -1171,7 +1177,12 @@ void Decoder::BranchTargetInMultiblockRange() {
   const auto InstEnd = DecodeInst->PC + DecodeInst->InstSize;
 
   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
-    if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
+    // Highball (2026-10-19): HB_FEX_RWX_NOCALLS=1 stops at calls for any code in read-write-execute memory
+    static const bool RwxNoCalls = [] {
+      const char* Env = getenv("HB_FEX_RWX_NOCALLS");
+      return Env && Env[0] == '1';
+    }();
+    if (ExecutableRangeWritable && (CTX->AreMonoHacksActive() || RwxNoCalls || EntryHot)) {
       // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
       // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
       // raw performance and disable tracking past calls for mono generated code.
@@ -1642,8 +1653,46 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         BlockInfo.CodePages.insert(CurrentCodePage);
       }
 
+      // Highball (v19, 2026-10-31): a legacy opcode that always faults in long mode ends the block before it, so the
+      // fall-through exit lets CompileBlock's fast #UD path raise the guest exception without a translation. Decoded
+      // into a block it is a brk that takes a host trap. Copy protections put one at every protected site.
+      if (BlockIt->NumInstructions && BlockInfo.Is64BitMode && CTX->FastLegacyUDEnabled()) {
+        const auto IsLegacyUD = [](uint8_t Byte) {
+          switch (Byte) {
+          case 0x06: case 0x07: case 0x0E:
+          case 0x16: case 0x17: case 0x1E: case 0x1F:
+          case 0x27: case 0x2F: case 0x37: case 0x3F:
+          case 0x60: case 0x61:
+            return true;
+          default:
+            return false;
+          }
+        };
+        bool EndsBeforeUD = false;
+        for (uint8_t Offset = 0; Offset < 15; ++Offset) {
+          const auto Byte = PeekByte(Offset);
+          if (!Byte) {
+            break;
+          }
+          if ((*Byte >= 0x40 && *Byte <= 0x4F) || *Byte == 0x26 || *Byte == 0x2E || *Byte == 0x36 || *Byte == 0x3E ||
+              *Byte == 0x64 || *Byte == 0x65 || *Byte == 0x66 || *Byte == 0x67 || *Byte == 0xF0 || *Byte == 0xF2 || *Byte == 0xF3) {
+            continue;
+          }
+          EndsBeforeUD = IsLegacyUD(*Byte) && (Offset == 0 || CTX->FastPrefixUDEnabled());
+          break;
+        }
+        if (EndsBeforeUD) {
+          break;
+        }
+      }
+
       LastFieldReadSize = 0;
+      const uint8_t* InstBytes = InstStream.AdjustedInstStream;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+      if (DecodeInst->InstSize) {
+        DecodedCode.emplace_back(InstBytes, DecodeInst->InstSize);
+        DecodedCodeBytes.insert(DecodedCodeBytes.end(), Instruction.begin(), Instruction.begin() + DecodeInst->InstSize);
+      }
       if (HitBadRelocation) {
         BlockInfo.TotalInstructionCount = 0;
         BlockInfo.Blocks = {*BlockIt};
@@ -1779,8 +1828,21 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   }
 }
 
+bool Decoder::DecodedCodeUnchanged() const {
+  const uint8_t* Bytes = DecodedCodeBytes.data();
+  for (const auto& [Code, Size] : DecodedCode) {
+    if (std::memcmp(Code, Bytes, Size) != 0) {
+      return false;
+    }
+    Bytes += Size;
+  }
+  return true;
+}
+
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+  DecodedCode.clear();
+  DecodedCodeBytes.clear();
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.Blocks.clear();
   VisitedBlocks.clear();
@@ -1790,6 +1852,32 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   DecodedSize = 0;
   if (MaxInst == 0) {
     MaxInst = CTX->Config.MaxInstPerBlock;
+  }
+  // Highball (2026-10-19): code in read-write-execute memory, a copy protection's or a JIT's, is rewritten often, and
+  // each rewrite translates again the whole compile unit holding it, on the thread that runs it next.
+  // HB_FEX_RWX_MAXINST caps the instructions of a unit that starts there (0, the default, leaves it as it is).
+  static const uint64_t RwxMaxInst = [] {
+    const char* Env = getenv("HB_FEX_RWX_MAXINST");
+    return Env && Env[0] ? strtoull(Env, nullptr, 10) : 0ULL;
+  }();
+  EntryWritable = Thread && CTX->SyscallHandler && CTX->SyscallHandler->QueryGuestExecutableRange(Thread, PC).Writable;
+  // Highball (2026-10-19): HB_FEX_SMC_HOT_MAXINST caps a unit starting on a page a write fault invalidated within
+  // HB_FEX_SMC_HOT_SECONDS (default 5); such units also end at calls
+  static const uint64_t HotMaxInst = [] {
+    const char* Env = getenv("HB_FEX_SMC_HOT_MAXINST");
+    return Env && Env[0] ? strtoull(Env, nullptr, 10) : 0ULL;
+  }();
+  static const uint64_t HotWindow = [] {
+    const char* Env = getenv("HB_FEX_SMC_HOT_SECONDS");
+    const uint64_t Seconds = Env && Env[0] ? strtoull(Env, nullptr, 10) : 5ULL;
+    return FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * (Seconds ? Seconds : 1);
+  }();
+  EntryHot = HotMaxInst && EntryWritable && CTX->HbIsHotSMCPage(PC, HotWindow);
+  if (EntryHot && MaxInst > HotMaxInst) {
+    MaxInst = HotMaxInst;
+  }
+  if (EntryWritable && RwxMaxInst && MaxInst > RwxMaxInst) {
+    MaxInst = RwxMaxInst;
   }
   this->MaxInst = MaxInst;
   MaxCondBranchForward = 0;

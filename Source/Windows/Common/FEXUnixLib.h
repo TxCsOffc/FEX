@@ -56,4 +56,12 @@ uint32_t GetPID();
 // Returns true if the system supports CPU Index in TPIDRRO
 bool SupportsTPIDRRO_CPU();
 
+// Highball smc-precise: writes through a second, writable mapping of the page (the page keeps its protection).
+// Needs the engine's matching unix library: an older one has no such entry.
+bool AliasWrite(void* Addr, const void* Data, uint32_t Size);
+
+// Highball HB_FEX_HOST_ZERO: maps fresh zero pages over the range, host protection Prot; false if the unix library
+// lacks the entry or the call fails (the caller then takes the ntdll path)
+bool ZeroPages(void* Addr, size_t Size, uint32_t Prot);
+
 } // namespace FEX::Windows::UnixLib

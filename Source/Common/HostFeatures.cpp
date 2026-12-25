@@ -358,12 +358,14 @@ void FEX::CPUFeatures::FillFeatureFlags() {
 #ifdef ARCHITECTURE_arm64
 static uint32_t GetFPCR() {
   uint64_t Result {};
-  __asm("mrs %[Res], FPCR" : [Res] "=r"(Result));
+  // volatile: the trap-enable probe below reads FPCR twice around a write; without it the compiler may reuse the
+  // first read (no inputs, no side effects as far as it knows) and the probe never sees the bits stick
+  __asm volatile("mrs %[Res], FPCR" : [Res] "=r"(Result));
   return Result;
 }
 
 static void SetFPCR(uint64_t Value) {
-  __asm("msr FPCR, %[Value]" ::[Value] "r"(Value));
+  __asm volatile("msr FPCR, %[Value]" ::[Value] "r"(Value));
 }
 
 #endif
@@ -394,6 +396,7 @@ static void OverrideFeatures(FEXCore::HostFeatures* Features, uint64_t ForceSVEW
   ENABLE_DISABLE_OPTION(SupportsAVXInst, AVX, AVX);
   ENABLE_DISABLE_OPTION(ProcessFeatures.SupportsSVE128, SVE, SVE);
   ENABLE_DISABLE_OPTION(SupportsAFP, AFP, AFP);
+  ENABLE_DISABLE_OPTION(SupportsFloatExceptions, FloatExceptions, FLOATEXCEPTIONS);
   ENABLE_DISABLE_OPTION(SupportsRCPC, LRCPC, LRCPC);
   ENABLE_DISABLE_OPTION(SupportsTSOImm9, LRCPC2, LRCPC2);
   ENABLE_DISABLE_OPTION(SupportsCSSC, CSSC, CSSC);

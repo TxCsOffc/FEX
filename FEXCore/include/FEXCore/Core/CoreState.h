@@ -286,6 +286,16 @@ struct alignas(64) CPUState {
   // Follows encoding of the TI bit in segment selector encoding.
   constexpr static uint32_t SEGMENT_ARRAY_INDEX_GDT = 0;
   constexpr static uint32_t SEGMENT_ARRAY_INDEX_LDT = 1;
+  // The hardware debug registers: DR0-DR3 linear addresses, DR6 status (B0-B3 set by a hit, sticky until
+  // software clears them), DR7 control. The JIT compiles a thread's breakpoints into its code (see
+  // X86State::DebugBreakpoints) and only reads DR6 and the trap mark at run time.
+  uint64_t dr[4] {};
+  uint64_t dr6 {};
+  uint64_t dr7 {};
+  // RF: a context loaded with the resume flag set lets the instruction it resumes at run once without taking its
+  // instruction breakpoint. x86 clears RF after that instruction; FEX keeps the RIP instead of the flag, so EFLAGS
+  // never carries a stale RF and threads without breakpoints pay nothing for it. ~0 when none.
+  uint64_t resume_flag_rip {~0ULL};
 };
 static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
 static_assert(std::is_standard_layout_v<CPUState>, "This needs to be standard layout");
@@ -473,11 +483,21 @@ struct CpuStateFrame {
 
 #ifdef _WIN32
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
-  uint32_t SuspendDoorbell {};
+  alignas(8) uint32_t SuspendDoorbell {};
+  // x86 debug events, next to the doorbell so that the check at every block start covers them with the same load:
+  // new debug registers for the thread to take at its next block start (the WoW64 frontend, whose context loads can
+  // happen inside a block), and a data breakpoint the previous instruction hit (raised as #DB at the block start,
+  // where the guest state is exact)
+  uint8_t DebugRegistersQueued {};
+  uint8_t DebugWatchHit {};
+  uint16_t DebugEventsPad {};
 #endif
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+  // Return-cache entries carry this generation when bulk clearing is disabled.
+  alignas(8) uint64_t CallRetEpoch {1};
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");

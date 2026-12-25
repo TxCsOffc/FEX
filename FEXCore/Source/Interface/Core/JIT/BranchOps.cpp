@@ -46,6 +46,25 @@ DEF_OP(CallbackReturn) {
 DEF_OP(ExitFunction) {
   auto Op = IROp->C<IR::IROp_ExitFunction>();
 
+  const bool UseCallRetEpoch = CTX->CallRetEpochEnabled();
+  const int32_t CallRetEntrySize = CTX->CallRetEntrySize();
+  auto LoadCallRetEpoch = [&] {
+    if (UseCallRetEpoch) {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
+      add(TMP3, STATE, TMP3);
+      ldar(TMP3, TMP3);
+    }
+  };
+  auto StoreCallRetEpoch = [&](bool Valid) {
+    if (UseCallRetEpoch) {
+      if (Valid) {
+        stp<ARMEmitter::IndexType::OFFSET>(TMP3, ARMEmitter::XReg::zr, REG_CALLRET_SP, 0x10);
+      } else {
+        stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, 0x10);
+      }
+    }
+  };
+
   ResetStack();
 
   if (CTX->HostFeatures.IsInstCountCI) [[unlikely]] {
@@ -169,10 +188,13 @@ DEF_OP(ExitFunction) {
         if (!Op->CallReturnBlock.IsInvalid()) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          LoadCallRetEpoch();
           (void)adr(TMP1, &l_CallReturn);
-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
+          StoreCallRetEpoch(true);
         } else {
-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CallRetEntrySize);
+          StoreCallRetEpoch(false);
         }
       } else if (Op->Hint == IR::BranchHint::CheckTF) {
         ARMEmitter::ForwardLabel TFUnset;
@@ -197,9 +219,21 @@ DEF_OP(ExitFunction) {
 
     if (Op->Hint == IR::BranchHint::Return) {
       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
-      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, CallRetEntrySize);
       sub(TMP1, TMP1, RipReg.X());
+      ARMEmitter::ForwardLabel LookupReturnTarget;
+      if (UseCallRetEpoch) {
+        (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LookupReturnTarget);
+        ldur(TMP1, REG_CALLRET_SP, -0x10);
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
+        add(TMP3, STATE, TMP3);
+        ldar(TMP3, TMP3);
+        sub(TMP1, TMP1, TMP3);
+      }
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      if (UseCallRetEpoch) {
+        (void)Bind(&LookupReturnTarget);
+      }
     }
 
     // L1 Cache
@@ -224,10 +258,13 @@ DEF_OP(ExitFunction) {
       if (!Op->CallReturnBlock.IsInvalid()) {
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        LoadCallRetEpoch();
         (void)adr(TMP1, &l_CallReturn);
-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
+        StoreCallRetEpoch(true);
       } else {
-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CallRetEntrySize);
+        StoreCallRetEpoch(false);
       }
       blr(TMP2);
       (void)Bind(&l_CallReturn);
@@ -365,7 +402,8 @@ DEF_OP(ValidateCode) {
     WorkingReg = TMP1;
   }
 
-  sub(ARMEmitter::Size::i32Bit, Dst, TMP1, CRC32Reg);
+  // Empty decode entries have a zero CRC; TMP1 is only initialized for nonempty code.
+  sub(ARMEmitter::Size::i32Bit, Dst, WorkingReg, CRC32Reg);
 
   ARMEmitter::ForwardLabel End;
   cbz_OrRestart(ARMEmitter::Size::i32Bit, Dst, &End);

@@ -211,14 +211,34 @@ uint32_t GetPID() {
 }
 
 bool SupportsTPIDRRO_CPU() {
-  if (Available()) {
-    FEXUnixLib_CheckSupportsTPIDRRO_CPU Args {};
-    Call(FEXUnixLibFunctions::CheckSupportsTPIDRRO_CPU, &Args);
-    // 1 means supports, anything else is unsupported.
-    return Args.Result == 1;
-  }
-
+  // Highball: macOS has no such control, and the engine's installed Unix library has no entry for it (an older table
+  // must not be indexed past its end)
   return false;
+}
+
+bool AliasWrite(void* Addr, const void* Data, uint32_t Size) {
+  if (!Available()) {
+    return false;
+  }
+  FEXUnixLib_AliasWrite Args {
+    .Addr = Addr,
+    .Data = Data,
+    .Size = Size,
+  };
+  return Call(FEXUnixLibFunctions::AliasWrite, &Args) == STATUS_SUCCESS;
+}
+
+bool ZeroPages(void* Addr, size_t Size, uint32_t Prot) {
+  if (!Available()) {
+    return false;
+  }
+  FEXUnixLib_ZeroPages Args {
+    .Addr = Addr,
+    .Size = Size,
+    .Prot = Prot,
+    .Pad = 0,
+  };
+  return Call(FEXUnixLibFunctions::ZeroPages, &Args) == STATUS_SUCCESS;
 }
 
 } // namespace FEX::Windows::UnixLib

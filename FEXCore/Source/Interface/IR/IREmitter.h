@@ -51,6 +51,39 @@ public:
 
   RegClass WalkFindRegClass(Ref Node) const;
 
+  // Highball HB_FEX_SMC_INLINE: the guest memory writes emitted so far (AllocateOp counts them), so a unit translated for
+  // a page that is not write-protected can check its remaining bytes after an instruction that wrote memory
+  uint64_t GuestMemoryWrites {};
+  void NoteGuestMemoryWrite(IROps Op) {
+    switch (Op) {
+    case OP_STOREMEM:
+    case OP_STOREMEMPAIR:
+    case OP_STOREMEMTSO:
+    case OP_STOREMEMX87SVEOPTPREDICATE:
+    case OP_VSTORENONTEMPORAL:
+    case OP_VSTORENONTEMPORALPAIR:
+    case OP_VSTOREVECTORELEMENT:
+    case OP_VSTOREVECTORMASKED:
+    case OP_MEMCPY:
+    case OP_MEMSET:
+    case OP_CAS:
+    case OP_CASPAIR:
+    case OP_ATOMICSWAP:
+    case OP_ATOMICFETCHADD:
+    case OP_ATOMICFETCHSUB:
+    case OP_ATOMICFETCHAND:
+    case OP_ATOMICFETCHCLR:
+    case OP_ATOMICFETCHOR:
+    case OP_ATOMICFETCHXOR:
+    case OP_ATOMICFETCHNEG:
+    case OP_PUSH:
+    case OP_PUSHTWO:
+    case OP_CACHELINEZERO:
+    case OP_F80BCDSTORE: GuestMemoryWrites++; break;
+    default: break;
+    }
+  }
+
   // These inlining helpers are used by IRDefines.inc so define first.
   Ref InlineMem(OpSize Size, Ref Offset, MemOffsetType OffsetType, uint8_t& OffsetScale, bool TSO = false) {
     uint64_t Imm {};

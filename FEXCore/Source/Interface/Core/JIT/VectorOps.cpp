@@ -294,7 +294,8 @@ void Arm64JITCore::VFScalarFMAOperation(IR::OpSize OpSize, IR::OpSize ElementSiz
 // The result is stored into the destination. The untouched bits of the destination come from Vector1, unless it's a 256 vector
 // and ZeroUpperBits is true, in which case the upper bits are zero.
 void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarBinaryOpCaller ScalarEmit,
-                                     ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2) {
+                                     ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2,
+                                     bool ScalarMergesWithNEP) {
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
   LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits, "128-bit operation doesn't support ZeroUpperBits in {}", __func__);
@@ -307,6 +308,7 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
                                                        ElementSize == IR::OpSize::i32Bit ? ARMEmitter::SubRegSize::i32Bit :
                                                                                            ARMEmitter::SubRegSize::i64Bit);
 
+  const auto ScalarMerges = HostSupportsAFP && ScalarMergesWithNEP;
   constexpr auto Predicate = ARMEmitter::PReg::p0;
 
   if (Dst == Vector1) {
@@ -315,12 +317,11 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
       mov(Dst.Q(), Vector1.Q());
     }
 
-    if (HostSupportsAFP) {
-      // If the host CPU supports AFP then scalar does an insert without modifying upper bits.
+    if (ScalarMerges) {
+      // The scalar instruction merges its result with the upper lanes.
       ScalarEmit(Dst, Vector1, Vector2);
     } else {
-      // If AFP is unsupported then the operation result goes in to a temporary.
-      // and then it gets inserted.
+      // Use a temporary when the instruction overwrites the upper lanes.
       ScalarEmit(VTMP1, Vector1, Vector2);
       if (!ZeroUpperBits && Is256Bit) {
         ptrue(SubRegSize.Vector, Predicate, ARMEmitter::PredicatePattern::SVE_VL1);
@@ -336,7 +337,7 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
       mov(Dst.Q(), Vector1.Q());
     }
 
-    if (HostSupportsAFP) {
+    if (ScalarMerges) {
       ScalarEmit(Dst, Vector1, Vector2);
     } else {
       ScalarEmit(VTMP1, Vector1, Vector2);
@@ -445,7 +446,7 @@ DEF_OP(VFMinScalarInsert) {
   const auto SubRegSize = ConvertSubRegSizePair248(IROp);
 
   auto ScalarEmit = [this, SubRegSize](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2) {
-    if (HostSupportsAFP) {
+    if (HostSupportsAH) {
       // AFP.AH lets fmin behave like x86 min
       fmin(SubRegSize.Scalar, Dst, Src1, Src2);
     } else {
@@ -463,7 +464,8 @@ DEF_OP(VFMinScalarInsert) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
-  VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2);
+  // FCSEL does not merge the upper lanes with FPCR.NEP set.
+  VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2, HostSupportsAH);
 }
 
 DEF_OP(VFMaxScalarInsert) {
@@ -473,7 +475,7 @@ DEF_OP(VFMaxScalarInsert) {
 
   // AFP can make this more optimal.
   auto ScalarEmit = [this, SubRegSize](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2) {
-    if (HostSupportsAFP) {
+    if (HostSupportsAH) {
       // AFP.AH lets fmax behave like x86 max
       fmax(SubRegSize.Scalar, Dst, Src1, Src2);
     } else {
@@ -489,7 +491,8 @@ DEF_OP(VFMaxScalarInsert) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
-  VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2);
+  // FCSEL does not merge the upper lanes with FPCR.NEP set.
+  VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, ScalarEmit, Dst, Vector1, Vector2, HostSupportsAH);
 }
 
 DEF_OP(VFSqrtScalarInsert) {
@@ -513,6 +516,8 @@ DEF_OP(VFSqrtScalarInsert) {
 
 DEF_OP(VFRSqrtScalarInsert) {
   const auto Op = IROp->C<IR::IROp_VFRSqrtScalarInsert>();
+  ARMEmitter::ForwardLabel TrapsOffSkip, TrapsRestoreSkip;
+  FPTrapsOff(&TrapsOffSkip);
   const auto ElementSize = Op->Header.ElementSize;
   const auto SubRegSize = ConvertSubRegSizePair248(IROp);
 
@@ -547,10 +552,13 @@ DEF_OP(VFRSqrtScalarInsert) {
   const auto Vector2 = GetVReg(Op->Vector2);
 
   VFScalarUnaryOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, Handlers[HandlerIndex], Dst, Vector1, Vector2);
+  FPTrapsRestore(&TrapsRestoreSkip);
 }
 
 DEF_OP(VFRecpScalarInsert) {
   const auto Op = IROp->C<IR::IROp_VFRecpScalarInsert>();
+  ARMEmitter::ForwardLabel TrapsOffSkip, TrapsRestoreSkip;
+  FPTrapsOff(&TrapsOffSkip);
   const auto ElementSize = Op->Header.ElementSize;
   const auto SubRegSize = ConvertSubRegSizePair248(IROp);
 
@@ -584,6 +592,7 @@ DEF_OP(VFRecpScalarInsert) {
   const auto Vector2 = GetVReg(Op->Vector2);
 
   VFScalarUnaryOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, Handlers[HandlerIndex], Dst, Vector1, Vector2);
+  FPTrapsRestore(&TrapsRestoreSkip);
 }
 
 DEF_OP(VFToFScalarInsert) {
@@ -1452,7 +1461,7 @@ DEF_OP(VFMin) {
   } else {
     LOGMAN_THROW_A_FMT(!IsScalar, "should use VFMinScalarInsert instead");
 
-    if (HostSupportsAFP) {
+    if (HostSupportsAH) {
       // AFP.AH lets fmin behave like x86 min
       fmin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
       return;
@@ -1511,7 +1520,7 @@ DEF_OP(VFMax) {
   } else {
     LOGMAN_THROW_A_FMT(!IsScalar, "should use VFMaxScalarInsert instead");
 
-    if (HostSupportsAFP) {
+    if (HostSupportsAH) {
       // AFP.AH lets fmax behave like x86 max
       fmax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
       return;
@@ -1536,6 +1545,8 @@ DEF_OP(VFMax) {
 
 DEF_OP(VFRecp) {
   const auto Op = IROp->C<IR::IROp_VFRecp>();
+  ARMEmitter::ForwardLabel TrapsOffSkip, TrapsRestoreSkip;
+  FPTrapsOff(&TrapsOffSkip);
   const auto OpSize = IROp->Size;
 
   const auto ElementSize = Op->Header.ElementSize;
@@ -1606,10 +1617,13 @@ DEF_OP(VFRecp) {
       fdiv(SubRegSize.Vector, Dst.Q(), VTMP1.Q(), Vector.Q());
     }
   }
+  FPTrapsRestore(&TrapsRestoreSkip);
 }
 
 DEF_OP(VFRecpPrecision) {
   const auto Op = IROp->C<IR::IROp_VFRecpPrecision>();
+  ARMEmitter::ForwardLabel TrapsOffSkip, TrapsRestoreSkip;
+  FPTrapsOff(&TrapsOffSkip);
   const auto OpSize = IROp->Size;
   const auto ElementSize = Op->Header.ElementSize;
 
@@ -1646,10 +1660,13 @@ DEF_OP(VFRecpPrecision) {
     fmov(SubRegSize.Vector, VTMP1.Q(), 1.0f);
     fdiv(SubRegSize.Vector, Dst.Q(), VTMP1.Q(), Vector.Q());
   }
+  FPTrapsRestore(&TrapsRestoreSkip);
 }
 
 DEF_OP(VFRSqrt) {
   const auto Op = IROp->C<IR::IROp_VFRSqrt>();
+  ARMEmitter::ForwardLabel TrapsOffSkip, TrapsRestoreSkip;
+  FPTrapsOff(&TrapsOffSkip);
   const auto OpSize = IROp->Size;
 
   const auto ElementSize = Op->Header.ElementSize;
@@ -1715,10 +1732,13 @@ DEF_OP(VFRSqrt) {
       fdiv(SubRegSize.Vector, Dst.Q(), VTMP1.Q(), VTMP2.Q());
     }
   }
+  FPTrapsRestore(&TrapsRestoreSkip);
 }
 
 DEF_OP(VFRSqrtPrecision) {
   const auto Op = IROp->C<IR::IROp_VFRSqrtPrecision>();
+  ARMEmitter::ForwardLabel TrapsOffSkip, TrapsRestoreSkip;
+  FPTrapsOff(&TrapsOffSkip);
   const auto OpSize = IROp->Size;
   const auto ElementSize = Op->Header.ElementSize;
 
@@ -1759,6 +1779,7 @@ DEF_OP(VFRSqrtPrecision) {
     fsqrt(SubRegSize.Vector, VTMP2.Q(), Vector.Q());
     fdiv(SubRegSize.Vector, Dst.Q(), VTMP1.Q(), VTMP2.Q());
   }
+  FPTrapsRestore(&TrapsRestoreSkip);
 }
 
 DEF_OP(VNot) {

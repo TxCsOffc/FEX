@@ -45,6 +45,15 @@ class RegisterAllocationPass;
 }
 
 namespace FEXCore::CPU {
+// One load or store of the REP MOVS/STOS loops (MemCpy and MemSet in MemoryOps.cpp), recognised by its encoding. The
+// loops work on copies of RCX/RSI/RDI: TMP2 walks the destination, TMP3 the source.
+struct StringLoopAccess {
+  bool Store;          // the store through TMP2, else the load through TMP3
+  bool Block;          // a 32-byte block of the unrolled loops (TMP2 is 32 - element size below the element when backwards)
+  int Direction;       // 1 forwards, -1 backwards
+  uint32_t AccessSize; // 32 for a block, else the element size
+};
+std::optional<StringLoopAccess> DecodeStringLoopAccess(const uint32_t* HostPC);
 class Arm64JITCore final : public CPUBackend, public Arm64Emitter {
 public:
   explicit Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread);
@@ -69,6 +78,33 @@ private:
   const bool HostSupportsAVX256 {};
   const bool HostSupportsRPRES {};
   const bool HostSupportsAFP {};
+  const bool HostSupportsAH {}; // Highball: AFP's AH in use (not with HB_FEX_LAZY_AFP)
+  const bool HostSupportsFloatExceptions {};
+
+  // x86 RCP*/RSQRT* never raise exceptions, but their host lowering (frecpe, frsqrte, fdiv, fsqrt) traps with the
+  // guest's exception masks armed in FPCR. Bracket them: TMP1 keeps the FPCR, TMP2 is scratch.
+  void FPTrapsOff(ARMEmitter::ForwardLabel* Skip) {
+    if (!HostSupportsFloatExceptions) return;
+    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+    // Skip the FPCR write when no trap enable is armed (IOE DZE OFE UFE IXE in bits 8-12, IDE in bit 15)
+    ubfx(ARMEmitter::Size::i64Bit, TMP2, TMP1, 8, 5);
+    ubfx(ARMEmitter::Size::i64Bit, TMP3, TMP1, 15, 1);
+    orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, Skip);
+    bic(ARMEmitter::Size::i64Bit, TMP2, TMP1, 0x1f00);
+    bic(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x8000);
+    msr(ARMEmitter::SystemRegister::FPCR, TMP2);
+    (void)Bind(Skip);
+  }
+  void FPTrapsRestore(ARMEmitter::ForwardLabel* Skip) {
+    if (!HostSupportsFloatExceptions) return;
+    ubfx(ARMEmitter::Size::i64Bit, TMP2, TMP1, 8, 5);
+    ubfx(ARMEmitter::Size::i64Bit, TMP3, TMP1, 15, 1);
+    orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, Skip);
+    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+    (void)Bind(Skip);
+  }
 
   bool HostSupportsSVE() const {
     return HostSupportsSVE128 || HostSupportsSVE256;
@@ -636,7 +672,8 @@ private:
                             ARMEmitter::VRegister Addend);
   using ScalarBinaryOpCaller = std::function<void(ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2)>;
   void VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarBinaryOpCaller ScalarEmit,
-                         ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2);
+                         ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2,
+                         bool ScalarMergesWithNEP = true);
   using ScalarUnaryOpCaller = std::function<void(ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar)>;
   void VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarUnaryOpCaller ScalarEmit,
                               ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1,
@@ -652,6 +689,18 @@ private:
 
   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
                   ARMEmitter::Register Divisor);
+
+  // Debug registers (X86State::DebugBreakpoints): the #DB trap of the two debug IR ops, and the data breakpoint
+  // checks every memory access emits while the thread has any (DebugWatchActive, set per compile)
+  bool DebugWatchActive {};
+  void EmitDebugTrap(ARMEmitter::Register RIP);
+  void EmitDebugWatchHit(uint8_t Bit);
+  void EmitDebugWatchCheck(ARMEmitter::Register Address, uint64_t Size, bool IsStore);
+  void EmitDebugWatchCheckMem(IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType,
+                              uint8_t OffsetScale, uint64_t Size, bool IsStore);
+  void EmitDebugWatchCheckImm(ARMEmitter::Register Base, int64_t Offset, uint64_t Size, bool IsStore);
+  void EmitDebugWatchCheckRange(ARMEmitter::Register Start, ARMEmitter::Register Length, uint64_t ElementSize, IR::OrderedNodeWrapper Direction,
+                                bool IsStore);
 
   void EmitSuspendInterruptCheck();
 

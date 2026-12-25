@@ -192,6 +192,11 @@ static NTSTATUS FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler(void* _Args) {
   return STATUS_SUCCESS;
 }
 
+
+// Highball smc-precise: not implemented on Linux (the macOS engine's fexunixlib_darwin.cpp has it)
+static NTSTATUS AliasWriteUnsupported(void*) {
+  return STATUS_NOT_SUPPORTED;
+}
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
@@ -201,6 +206,8 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_DeleteSHMStatsFileHandler,
   FEXUnixLib_MapFileHandler,
   FEXUnixLib_GetPIDHandler,
+  AliasWriteUnsupported,
+  AliasWriteUnsupported, // ZeroPages
   FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler,
 };
 

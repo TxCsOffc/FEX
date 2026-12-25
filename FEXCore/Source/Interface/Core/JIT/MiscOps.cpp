@@ -86,6 +86,53 @@ DEF_OP(Break) {
   br(TMP1);
 }
 
+// #DB from JIT code: the frontend maps X86_TRAPNO_DB to the single-step exception at State.rip
+void Arm64JITCore::EmitDebugTrap(ARMEmitter::Register RIP) {
+  str(RIP.X(), STATE_PTR(CpuStateFrame, State.rip));
+
+  Core::CpuStateFrame::SynchronousFaultDataStruct State = {
+    .FaultToTopAndGeneratedException = 1,
+    .Signal = Core::FAULT_SIGTRAP,
+    .TrapNo = X86State::X86_TRAPNO_DB,
+    .si_code = 4, // TRAP_HWBKPT
+    .err_code = 0,
+  };
+
+  uint64_t Constant {};
+  memcpy(&Constant, &State, sizeof(State));
+
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Constant);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
+  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
+  br(TMP1);
+}
+
+DEF_OP(DebugBreakpoint) {
+  const auto Op = IROp->C<IR::IROp_DebugBreakpoint>();
+  const auto RIP = GetReg(Op->RIP);
+  ARMEmitter::ForwardLabel Trap, Done;
+
+  // The resume flag of the context the thread continued with lets this instruction run once. No flag-setting compare:
+  // NZCV holds the guest's flags.
+  ldr(TMP1, STATE_PTR(CpuStateFrame, State.resume_flag_rip));
+  eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, RIP);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Trap);
+  movn(ARMEmitter::Size::i64Bit, TMP1, 0);
+  str(TMP1, STATE_PTR(CpuStateFrame, State.resume_flag_rip));
+  (void)b(&Done);
+
+  (void)Bind(&Trap);
+  ldr(TMP1, STATE_PTR(CpuStateFrame, State.dr6));
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Op->Mask);
+  orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  str(TMP1, STATE_PTR(CpuStateFrame, State.dr6));
+  ResetStack();
+  EmitDebugTrap(RIP);
+
+  (void)Bind(&Done);
+}
+
+
 DEF_OP(GetRoundingMode) {
   auto Dst = GetReg(Node);
   mrs(Dst, ARMEmitter::SystemRegister::FPCR);
@@ -107,10 +154,32 @@ DEF_OP(GetRoundingMode) {
   bfi(ARMEmitter::Size::i64Bit, Dst, TMP1, 30, 2);
 }
 
+DEF_OP(GetFPExceptionFlags) {
+  auto Dst = GetReg(Node);
+  // FPSR IOC(0) DZC(1) OFC(2) UFC(3) IXC(4) IDC(7) -> MXCSR IE(0) DE(1) ZE(2) OE(3) UE(4) PE(5)
+  mrs(TMP1, ARMEmitter::SystemRegister::FPSR);
+  and_(ARMEmitter::Size::i32Bit, Dst, TMP1, 1);
+  ubfx(ARMEmitter::Size::i32Bit, TMP2, TMP1, 1, 4);
+  orr(ARMEmitter::Size::i32Bit, Dst, Dst, TMP2, ARMEmitter::ShiftType::LSL, 2);
+  ubfx(ARMEmitter::Size::i32Bit, TMP2, TMP1, 7, 1);
+  orr(ARMEmitter::Size::i32Bit, Dst, Dst, TMP2, ARMEmitter::ShiftType::LSL, 1);
+}
+
 DEF_OP(SetRoundingMode) {
   auto Op = IROp->C<IR::IROp_SetRoundingMode>();
   auto Src = GetReg(Op->RoundMode);
   auto MXCSR = GetReg(Op->MXCSR);
+
+  if (Op->SetDAZ) {
+    // A full MXCSR load (LDMXCSR, FXRSTOR, XRSTOR): the six status flags live in the host FPSR cumulative bits while
+    // the JIT runs, as on ARM64EC Windows. MXCSR IE(0) DE(1) ZE(2) OE(3) UE(4) PE(5) -> FPSR IOC(0) IDC(7) DZC(1) OFC(2) UFC(3) IXC(4)
+    and_(ARMEmitter::Size::i32Bit, TMP1, MXCSR, 1);
+    ubfx(ARMEmitter::Size::i32Bit, TMP2, MXCSR, 2, 4);
+    orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 1);
+    ubfx(ARMEmitter::Size::i32Bit, TMP2, MXCSR, 1, 1);
+    orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 7);
+    msr(ARMEmitter::SystemRegister::FPSR, TMP1);
+  }
 
   // As above, setup the rounding flags in [31:30]
   rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
@@ -132,6 +201,27 @@ DEF_OP(SetRoundingMode) {
   if (Op->SetDAZ && HostSupportsAFP) {
     // Extract DAZ from MXCSR and insert to in FPCR.FIZ
     bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
+  }
+
+  if (Op->SetDAZ && HostSupportsFloatExceptions) {
+    // DAZ also goes to FPCR bit 19 (FZ16), where the ARM64EC context conversion keeps it (ntdll's fpcsr_to_mxcsr), so
+    // native code reading the live FPCR (RtlCaptureContext, setjmp) sees the guest's DAZ and a later context continue
+    // does not bring back an old one. FZ16 only flushes half-precision arithmetic, not the conversions F16C uses.
+    ubfx(ARMEmitter::Size::i32Bit, TMP2, MXCSR, 6, 1);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 19, 1);
+  }
+
+  if (Op->SetDAZ && HostSupportsFloatExceptions) {
+    // The six exception masks arm the FPCR trap enables, so an unmasked SSE exception traps on the host and is
+    // delivered as the guest's #XM. MXCSR IM(7) DM(8) ZM(9) OM(10) UM(11) PM(12) (1 = masked)
+    // -> FPCR IOE(8) IDE(15) DZE(9) OFE(10) UFE(11) IXE(12) (1 = trap)
+    mvn(ARMEmitter::Size::i32Bit, TMP2, MXCSR);
+    lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 7);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 8, 1);
+    lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 1);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 15, 1);
+    lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 1);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 9, 4);
   }
 
   // Now save the new FPCR
@@ -341,12 +431,20 @@ DEF_OP(Yield) {
 
 DEF_OP(MonoBackpatcherWrite) {
   auto Op = IROp->C<IR::IROp_MonoBackpatcherWrite>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(Op->Size), true);
+  }
 
   mov(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->Addr));
   mov(ARMEmitter::Size::i64Bit, TMP4, GetReg(Op->Value));
 
   PushDynamicRegs(TMP1);
   SpillStaticRegs(TMP1);
+  if (HostSupportsFloatExceptions) {
+    // Keep the guest's MXCSR status flags (FPSR) out of reach of the C++ code invalidation
+    mrs(TMP1, ARMEmitter::SystemRegister::FPSR);
+    str<ARMEmitter::IndexType::PRE>(TMP1, ARMEmitter::Reg::rsp, -16);
+  }
 
   mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R());
   mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, IR::OpSizeToSize(Op->Size));
@@ -374,6 +472,10 @@ DEF_OP(MonoBackpatcherWrite) {
   strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
 #endif
 
+  if (HostSupportsFloatExceptions) {
+    ldr<ARMEmitter::IndexType::POST>(TMP1, ARMEmitter::Reg::rsp, 16);
+    msr(ARMEmitter::SystemRegister::FPSR, TMP1);
+  }
   FillStaticRegs();
   PopDynamicRegs();
 }

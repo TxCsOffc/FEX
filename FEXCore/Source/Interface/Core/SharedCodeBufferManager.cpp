@@ -7,6 +7,9 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <algorithm>
+#include <cstdlib>
+
 #ifndef _WIN32
 #include <FEXCore/Utils/PrctlUtils.h>
 #endif
@@ -108,5 +111,22 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
   return AllocateNew(MAX_CODE_SIZE);
+}
+
+// Highball HB_FEX_PRIVATE_MB: a private code buffer at least this big (MB), so a thread whose code is retranslated in
+// long sweeps keeps a whole sweep. Branches out of the 128 MB range link through the dispatcher (ExitFunctionLink).
+static size_t HbPrivateCodeBufferSize() {
+  static const size_t Size = [] {
+    const char* Setting = std::getenv("HB_FEX_PRIVATE_MB");
+    const size_t MB = Setting ? std::strtoull(Setting, nullptr, 10) : 0;
+    return std::min<size_t>(MB, 2048) << 20;
+  }();
+  return Size;
+}
+
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocatePrivateCodeBuffer() {
+  auto Buffer = fextl::make_shared<CodeBuffer>(std::max(GetLatest()->TotalAllocationSize(), HbPrivateCodeBufferSize()), NameJITBuffers);
+  OnCodeBufferAllocated(Buffer);
+  return Buffer;
 }
 } // namespace FEXCore::CPU

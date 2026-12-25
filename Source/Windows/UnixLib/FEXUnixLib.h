@@ -12,6 +12,8 @@ enum class FEXUnixLibFunctions : uint32_t {
   DeleteSHMStatsFile,
   MapFile,
   GetPID,
+  AliasWrite,
+  ZeroPages,
   CheckSupportsTPIDRRO_CPU,
   MAX,
 };
@@ -65,9 +67,27 @@ static_assert(sizeof(FEXUnixLib_MapFile) == 24);
 struct FEXUnixLib_GetPID {
   uint32_t Result;
 };
+
+// Highball smc-precise: write Size bytes at Addr through a second, writable mapping of the same memory (macOS: the
+// engine's fexunixlib_darwin.cpp), leaving the page's own protection as it is for every thread.
+struct FEXUnixLib_AliasWrite {
+  void* Addr;
+  const void* Data;
+  uint32_t Size;
+  uint32_t Pad;
+};
 static_assert(sizeof(FEXUnixLib_GetPID) == 4);
 
 struct FEXUnixLib_CheckSupportsTPIDRRO_CPU {
   uint32_t Result;
 };
 static_assert(sizeof(FEXUnixLib_CheckSupportsTPIDRRO_CPU) == 4);
+
+// Highball (2026-10-19): fresh zero pages over [Addr, Addr + Size) with host protection Prot (PROT_ bits), in one call
+struct FEXUnixLib_ZeroPages {
+  void* Addr;
+  uint64_t Size;
+  uint32_t Prot;
+  uint32_t Pad;
+};
+static_assert(sizeof(FEXUnixLib_ZeroPages) == 24);

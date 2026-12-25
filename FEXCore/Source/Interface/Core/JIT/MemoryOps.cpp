@@ -612,6 +612,110 @@ ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
   FEX_UNREACHABLE;
 }
 
+// Data breakpoints (X86State::DebugBreakpoints::Watches): an access that overlaps a watched range sets the
+// breakpoint's DR6 bit and CpuStateFrame::DebugWatchHit. A thread with data breakpoints runs one instruction per
+// block, so the check at the next block start raises the trap right after the instruction, as x86 does. Emitted before
+// the access, with the thread's ranges as constants: the thread's code is recompiled when they change. Uses TMP3 and
+// TMP4 only, before the op's own code, and leaves NZCV alone (it holds the guest's flags between ops): the range tests
+// are sign tests of differences, exact for user-space addresses (below 2^62).
+void Arm64JITCore::EmitDebugWatchHit(uint8_t Bit) {
+  ldr(TMP4, STATE_PTR(CpuStateFrame, State.dr6));
+  orr(ARMEmitter::Size::i64Bit, TMP4, TMP4, 1ULL << Bit);
+  str(TMP4, STATE_PTR(CpuStateFrame, State.dr6));
+  LoadConstant(ARMEmitter::Size::i32Bit, TMP4, 1);
+  strb(TMP4.W(), STATE_PTR(CpuStateFrame, DebugWatchHit));
+}
+
+void Arm64JITCore::EmitDebugWatchCheck(ARMEmitter::Register Address, uint64_t Size, bool IsStore) {
+  const auto& Breakpoints = ThreadState->DebugBreakpoints;
+  for (uint32_t i = 0; i < Breakpoints.NumWatch; ++i) {
+    const auto& Watch = Breakpoints.Watches[i];
+    if (Watch.WriteOnly && !IsStore) {
+      continue;
+    }
+    ARMEmitter::ForwardLabel Miss;
+    // [Address, Address + Size) overlaps [Start, Start + Length) when Start - Size < Address < Start + Length
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Watch.Start + Watch.Length);
+    sub(ARMEmitter::Size::i64Bit, TMP4, Address, TMP4);
+    (void)tbz(TMP4, 63, &Miss); // Address >= Start + Length
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Watch.Start - Size);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, Address);
+    (void)tbz(TMP4, 63, &Miss); // Address <= Start - Size
+    EmitDebugWatchHit(Watch.Bit);
+    (void)Bind(&Miss);
+  }
+}
+
+void Arm64JITCore::EmitDebugWatchCheckMem(IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
+                                          IR::MemOffsetType OffsetType, uint8_t OffsetScale, uint64_t Size, bool IsStore) {
+  EmitDebugWatchCheck(ApplyMemOperand(AccessSize, Base, TMP3, Offset, OffsetType, OffsetScale), Size, IsStore);
+}
+
+void Arm64JITCore::EmitDebugWatchCheckImm(ARMEmitter::Register Base, int64_t Offset, uint64_t Size, bool IsStore) {
+  if (Offset == 0) {
+    EmitDebugWatchCheck(Base, Size, IsStore);
+    return;
+  }
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, static_cast<uint64_t>(Offset));
+  add(ARMEmitter::Size::i64Bit, TMP3, Base, TMP3);
+  EmitDebugWatchCheck(TMP3, Size, IsStore);
+}
+
+// A string instruction's whole range: Length elements of ElementSize from Start, forwards or backwards (Direction is
+// the +1/-1 of the DF flag, inline or in a register). The trap follows the instruction, not the matching element.
+void Arm64JITCore::EmitDebugWatchCheckRange(ARMEmitter::Register Start, ARMEmitter::Register Length, uint64_t ElementSize,
+                                            IR::OrderedNodeWrapper Direction, bool IsStore) {
+  const auto& Breakpoints = ThreadState->DebugBreakpoints;
+  bool Any = false;
+  for (uint32_t i = 0; i < Breakpoints.NumWatch; ++i) {
+    Any |= !(Breakpoints.Watches[i].WriteOnly && !IsStore);
+  }
+  if (!Any) {
+    return;
+  }
+
+  ARMEmitter::ForwardLabel Done, Backward, Compare;
+  (void)cbz(ARMEmitter::Size::i64Bit, Length, &Done);
+  // TMP3 = bytes, then TMP1 = first byte, TMP2 = one past the last
+  lsl(ARMEmitter::Size::i64Bit, TMP3, Length, FEXCore::ilog2(ElementSize));
+  uint64_t DirectionConstant {};
+  const bool DirectionIsInline = IsInlineConstant(Direction, &DirectionConstant);
+  const bool ConstantBackward = DirectionIsInline && static_cast<int64_t>(DirectionConstant) < 0;
+  if (!DirectionIsInline) {
+    (void)tbnz(GetReg(Direction), 1, &Backward);
+  }
+  if (!ConstantBackward) {
+    mov(ARMEmitter::Size::i64Bit, TMP1, Start);
+    add(ARMEmitter::Size::i64Bit, TMP2, Start, TMP3);
+    if (!DirectionIsInline) {
+      (void)b(&Compare);
+    }
+  }
+  if (!DirectionIsInline || ConstantBackward) {
+    (void)Bind(&Backward);
+    add(ARMEmitter::Size::i64Bit, TMP2, Start, ElementSize);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
+  }
+  (void)Bind(&Compare);
+  for (uint32_t i = 0; i < Breakpoints.NumWatch; ++i) {
+    const auto& Watch = Breakpoints.Watches[i];
+    if (Watch.WriteOnly && !IsStore) {
+      continue;
+    }
+    ARMEmitter::ForwardLabel Miss;
+    // [TMP1, TMP2) overlaps [Start, Start + Length) when TMP1 < Start + Length and Start < TMP2
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Watch.Start + Watch.Length);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP1, TMP4);
+    (void)tbz(TMP4, 63, &Miss);
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Watch.Start);
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP2);
+    (void)tbz(TMP4, 63, &Miss);
+    EmitDebugWatchHit(Watch.Bit);
+    (void)Bind(&Miss);
+  }
+  (void)Bind(&Done);
+}
+
 ARMEmitter::Register Arm64JITCore::ApplyMemOperand(IR::OpSize AccessSize, ARMEmitter::Register Base, ARMEmitter::Register Tmp,
                                                    IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
   if (Offset.IsInvalid()) {
@@ -703,6 +807,9 @@ ARMEmitter::SVEMemOperand Arm64JITCore::GenerateSVEMemOperand(IR::OpSize AccessS
 
 DEF_OP(LoadMem) {
   const auto Op = IROp->C<IR::IROp_LoadMem>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckMem(IROp->Size, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(IROp->Size), false);
+  }
   const auto OpSize = IROp->Size;
 
   const auto MemReg = GetReg(Op->Addr);
@@ -740,6 +847,9 @@ DEF_OP(LoadMem) {
 
 DEF_OP(LoadMemPair) {
   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckImm(GetReg(Op->Addr), Op->Offset, 2 * IR::OpSizeToSize(IROp->Size), false);
+  }
   const auto Addr = GetReg(Op->Addr);
 
   if (Op->Class == IR::RegClass::GPR) {
@@ -766,6 +876,9 @@ DEF_OP(LoadMemPair) {
 
 DEF_OP(LoadMemTSO) {
   const auto Op = IROp->C<IR::IROp_LoadMemTSO>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckMem(IROp->Size, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(IROp->Size), false);
+  }
   const auto OpSize = IROp->Size;
 
   const auto MemReg = GetReg(Op->Addr);
@@ -855,6 +968,9 @@ DEF_OP(LoadMemTSO) {
 DEF_OP(VLoadVectorMasked) {
 
   const auto Op = IROp->C<IR::IROp_VLoadVectorMasked>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckMem(IROp->Size, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(IROp->Size), false);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -958,6 +1074,9 @@ DEF_OP(VLoadVectorMasked) {
 
 DEF_OP(VStoreVectorMasked) {
   const auto Op = IROp->C<IR::IROp_VStoreVectorMasked>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckMem(IROp->Size, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -1361,6 +1480,9 @@ DEF_OP(VLoadVectorGatherMaskedQPS) {
 
 DEF_OP(VLoadVectorElement) {
   const auto Op = IROp->C<IR::IROp_VLoadVectorElement>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->ElementSize), false);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -1399,6 +1521,9 @@ DEF_OP(VLoadVectorElement) {
 
 DEF_OP(VStoreVectorElement) {
   const auto Op = IROp->C<IR::IROp_VStoreVectorElement>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), IR::OpSizeToSize(IROp->ElementSize), true);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -1433,6 +1558,9 @@ DEF_OP(VStoreVectorElement) {
 
 DEF_OP(VBroadcastFromMem) {
   const auto Op = IROp->C<IR::IROp_VBroadcastFromMem>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Address), IR::OpSizeToSize(IROp->ElementSize), false);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -1480,6 +1608,10 @@ DEF_OP(VBroadcastFromMem) {
 
 DEF_OP(Push) {
   const auto Op = IROp->C<IR::IROp_Push>();
+  if (DebugWatchActive) {
+    sub(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->Addr), IR::OpSizeToSize(Op->ValueSize));
+    EmitDebugWatchCheck(TMP3, IR::OpSizeToSize(Op->ValueSize), true);
+  }
   const auto ValueSize = IR::OpSizeToSize(Op->ValueSize);
   auto Src = GetReg(Op->Value);
   const auto AddrSrc = GetReg(Op->Addr);
@@ -1565,6 +1697,10 @@ DEF_OP(Push) {
 
 DEF_OP(PushTwo) {
   const auto Op = IROp->C<IR::IROp_PushTwo>();
+  if (DebugWatchActive) {
+    sub(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->Addr), 2 * IR::OpSizeToSize(Op->ValueSize));
+    EmitDebugWatchCheck(TMP3, 2 * IR::OpSizeToSize(Op->ValueSize), true);
+  }
   const auto ValueSize = IR::OpSizeToSize(Op->ValueSize);
   auto Src1 = GetReg(Op->Value1);
   auto Src2 = GetReg(Op->Value2);
@@ -1588,6 +1724,9 @@ DEF_OP(PushTwo) {
 
 DEF_OP(Pop) {
   const auto Op = IROp->C<IR::IROp_Pop>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->InoutAddr), IR::OpSizeToSize(Op->Size), false);
+  }
   const auto Size = IR::OpSizeToSize(Op->Size);
   const auto Addr = GetReg(Op->InoutAddr);
   const auto Dst = GetReg(Op->OutValue);
@@ -1620,6 +1759,9 @@ DEF_OP(Pop) {
 
 DEF_OP(PopTwo) {
   const auto Op = IROp->C<IR::IROp_PopTwo>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->InoutAddr), 2 * IR::OpSizeToSize(Op->Size), false);
+  }
   const auto Size = IR::OpSizeToSize(Op->Size);
   const auto Addr = GetReg(Op->InoutAddr);
   auto Dst1 = GetReg(Op->OutValue1);
@@ -1651,6 +1793,9 @@ DEF_OP(PopTwo) {
 
 DEF_OP(StoreMem) {
   const auto Op = IROp->C<IR::IROp_StoreMem>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckMem(IROp->Size, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
 
   const auto MemReg = GetReg(Op->Addr);
@@ -1702,6 +1847,9 @@ DEF_OP(StoreMem) {
 
 DEF_OP(StoreMemX87SVEOptPredicate) {
   const auto Op = IROp->C<IR::IROp_StoreMemX87SVEOptPredicate>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), 10, true);
+  }
   const auto Predicate = PRED_X87_SVEOPT;
 
   LOGMAN_THROW_A_FMT(HostSupportsSVE128 || HostSupportsSVE256, "StoreMemX87SVEOptPredicate needs SVE support");
@@ -1733,6 +1881,9 @@ DEF_OP(StoreMemX87SVEOptPredicate) {
 
 DEF_OP(LoadMemX87SVEOptPredicate) {
   const auto Op = IROp->C<IR::IROp_LoadMemX87SVEOptPredicate>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheck(GetReg(Op->Addr), 10, false);
+  }
   const auto Dst = GetVReg(Node);
   const auto Predicate = PRED_X87_SVEOPT;
   const auto MemReg = GetReg(Op->Addr);
@@ -1764,6 +1915,9 @@ DEF_OP(LoadMemX87SVEOptPredicate) {
 
 DEF_OP(StoreMemPair) {
   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckImm(GetReg(Op->Addr), Op->Offset, 2 * IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
   const auto Addr = GetReg(Op->Addr);
 
@@ -1790,6 +1944,9 @@ DEF_OP(StoreMemPair) {
 
 DEF_OP(StoreMemTSO) {
   const auto Op = IROp->C<IR::IROp_StoreMemTSO>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckMem(IROp->Size, GetReg(Op->Addr), Op->Offset, Op->OffsetType, Op->OffsetScale, IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
 
   const auto MemReg = GetReg(Op->Addr);
@@ -1863,6 +2020,14 @@ DEF_OP(StoreMemTSO) {
 
 DEF_OP(MemSet) {
   const auto Op = IROp->C<IR::IROp_MemSet>();
+  if (DebugWatchActive) {
+    if (Op->Prefix.IsInvalid()) {
+      EmitDebugWatchCheckRange(GetReg(Op->Addr), GetReg(Op->Length), IR::OpSizeToSize(Op->Size), Op->Direction, true);
+    } else {
+      add(ARMEmitter::Size::i64Bit, TMP2, GetReg(Op->Prefix), GetReg(Op->Addr));
+      EmitDebugWatchCheckRange(TMP2, GetReg(Op->Length), IR::OpSizeToSize(Op->Size), Op->Direction, true);
+    }
+  }
 
   const bool IsAtomic = CTX->IsMemcpyAtomicTSOEnabled();
   const auto Size = IR::OpSizeToSize(Op->Size);
@@ -1901,6 +2066,7 @@ DEF_OP(MemSet) {
     (void)tbnz(DirectionReg, 1, &BackwardImpl);
   }
 
+  // DecodeStringLoopAccess recognises the stores below: keep the two in sync
   auto MemStore = [this](auto Value, uint32_t OpSize, int32_t Size) {
     switch (OpSize) {
     case 1: strb<ARMEmitter::IndexType::POST>(Value.W(), TMP2, Size); break;
@@ -2098,6 +2264,10 @@ DEF_OP(MemSet) {
 
 DEF_OP(MemCpy) {
   const auto Op = IROp->C<IR::IROp_MemCpy>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckRange(GetReg(Op->Src), GetReg(Op->Length), IR::OpSizeToSize(Op->Size), Op->Direction, false);
+    EmitDebugWatchCheckRange(GetReg(Op->Dest), GetReg(Op->Length), IR::OpSizeToSize(Op->Size), Op->Direction, true);
+  }
 
   const bool IsAtomic = CTX->IsMemcpyAtomicTSOEnabled();
   const auto Size = IR::OpSizeToSize(Op->Size);
@@ -2140,6 +2310,7 @@ DEF_OP(MemCpy) {
     (void)tbnz(DirectionReg, 1, &BackwardImpl);
   }
 
+  // DecodeStringLoopAccess recognises the loads and stores below: keep the two in sync
   auto MemCpy = [this](uint32_t OpSize, int32_t Size) {
     switch (OpSize) {
     case 1:
@@ -2401,6 +2572,56 @@ DEF_OP(MemCpy) {
   }
 }
 
+// Recognises the loads and stores MemCpy and MemSet emit for REP MOVS/STOS (keep in sync with them), so that an
+// exception or SMC fault inside the loop can resume the instruction at the iteration it reached
+// (ContextImpl::RestoreStringOpProgressFromHostPC) instead of the first one. The MOPS forms are not recognised.
+std::optional<StringLoopAccess> DecodeStringLoopAccess(const uint32_t* HostPC) {
+  const uint32_t Instr = HostPC[0];
+  const uint32_t Rn = (Instr >> 5) & 31;
+  const auto SignExtend = [](uint32_t Value, int Bits) {
+    return static_cast<int32_t>(Value << (32 - Bits)) >> (32 - Bits);
+  };
+
+  // ldp/stp q, q, [Rn], #+-32 (post-index)
+  if ((Instr >> 23) == 0x159) {
+    const bool Store = !((Instr >> 22) & 1);
+    const int32_t Offset = SignExtend((Instr >> 15) & 0x7f, 7) * 16;
+    if ((Offset == 32 || Offset == -32) && Rn == (Store ? TMP2 : TMP3).Idx()) {
+      return StringLoopAccess {Store, true, Offset > 0 ? 1 : -1, 32};
+    }
+    return std::nullopt;
+  }
+
+  // ldrb/ldrh/ldr and strb/strh/str [Rn], #+-size (post-index)
+  if ((Instr & 0x3f200c00) == 0x38000400) {
+    const uint32_t Opc = (Instr >> 22) & 3;
+    const uint32_t Size = 1U << (Instr >> 30);
+    const int32_t Offset = SignExtend((Instr >> 12) & 0x1ff, 9);
+    if (Opc <= 1 && (Offset == static_cast<int32_t>(Size) || Offset == -static_cast<int32_t>(Size)) && Rn == (Opc == 0 ? TMP2 : TMP3).Idx()) {
+      return StringLoopAccess {Opc == 0, false, Offset > 0 ? 1 : -1, Size};
+    }
+    return std::nullopt;
+  }
+
+  // The TSO element loops: ldapr*/ldar* [TMP3] or stlr* [TMP2], the pointer moves in an add/sub after the store
+  const bool LoadAcquire = (Instr & 0x3ffffc00) == 0x38bfc000 || (Instr & 0x3ffffc00) == 0x08dffc00;
+  const bool StoreRelease = (Instr & 0x3ffffc00) == 0x089ffc00;
+  if ((LoadAcquire && Rn == TMP3.Idx()) || (StoreRelease && Rn == TMP2.Idx())) {
+    const uint32_t Size = 1U << (Instr >> 30);
+    const uint32_t PtrUpdate = (Size << 10) | (TMP2.Idx() << 5) | TMP2.Idx();
+    for (int i = 1; i <= 8; ++i) {
+      if (HostPC[i] == (0x91000000 | PtrUpdate)) {
+        return StringLoopAccess {StoreRelease, false, 1, Size};
+      }
+      if (HostPC[i] == (0xd1000000 | PtrUpdate)) {
+        return StringLoopAccess {StoreRelease, false, -1, Size};
+      }
+    }
+  }
+
+  return std::nullopt;
+}
+
 DEF_OP(CacheLineClear) {
   if (!CTX->HostFeatures.SupportsCacheMaintenanceOps) {
     dmb(ARMEmitter::BarrierScope::SY);
@@ -2457,6 +2678,10 @@ DEF_OP(CacheLineClean) {
 
 DEF_OP(CacheLineZero) {
   auto Op = IROp->C<IR::IROp_CacheLineZero>();
+  if (DebugWatchActive) {
+    and_(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->Addr), ~63ULL);
+    EmitDebugWatchCheck(TMP3, 64, true);
+  }
 
   auto MemReg = GetReg(Op->Addr);
 
@@ -2516,6 +2741,9 @@ DEF_OP(Prefetch) {
 
 DEF_OP(VStoreNonTemporal) {
   const auto Op = IROp->C<IR::IROp_VStoreNonTemporal>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckImm(GetReg(Op->Addr), Op->Offset, IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
@@ -2542,6 +2770,9 @@ DEF_OP(VStoreNonTemporal) {
 
 DEF_OP(VStoreNonTemporalPair) {
   const auto Op = IROp->C<IR::IROp_VStoreNonTemporalPair>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckImm(GetReg(Op->Addr), Op->Offset, 2 * IR::OpSizeToSize(IROp->Size), true);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is128Bit = OpSize == IR::OpSize::i128Bit;
@@ -2558,6 +2789,9 @@ DEF_OP(VStoreNonTemporalPair) {
 
 DEF_OP(VLoadNonTemporal) {
   const auto Op = IROp->C<IR::IROp_VLoadNonTemporal>();
+  if (DebugWatchActive) {
+    EmitDebugWatchCheckImm(GetReg(Op->Addr), Op->Offset, IR::OpSizeToSize(IROp->Size), false);
+  }
   const auto OpSize = IROp->Size;
 
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;

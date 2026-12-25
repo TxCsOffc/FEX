@@ -2103,6 +2103,12 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Lock code mutex during any SIGBUS handling that potentially changes code.
   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
+  struct HbJitWriteScope {
+    HbJitWriteScope() { FEXCore::Context::HbJitWrite(true); }
+    ~HbJitWriteScope() { FEXCore::Context::HbJitWrite(false); }
+  };
+  // Before lk: the lock and the patched instructions are in the MAP_JIT code buffer, and so is the unlock.
+  HbJitWriteScope JitWrite;
   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
 
   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*

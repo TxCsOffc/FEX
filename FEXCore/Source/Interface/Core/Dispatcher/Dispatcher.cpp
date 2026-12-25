@@ -40,7 +40,9 @@ constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
   : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
   , CTX {ctx} {
+  FEXCore::Context::HbJitWrite(true);
   EmitDispatcher();
+  FEXCore::Context::HbJitWrite(false);
 
   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
 }
@@ -122,7 +124,24 @@ void Dispatcher::EmitDispatcher() {
 
   ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
 
-  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+  // FPCR holds the guest's MXCSR rounding mode, flush to zero and DAZ (bit 19, as in the ARM64EC context mapping)
+  // while ARM64EC code runs, and that code may change them on the guest's behalf: the CRT's _controlfp does, through
+  // __os_arm64x_set_x64_information. Take them back. The exception masks stay with the emulator (SetX64Mxcsr), the
+  // trap enables are off in native code.
+  // FPCR.RMode (23:22) 01 = towards +inf, 10 = towards -inf; MXCSR.RC (14:13) 01 = down, 10 = up.
+  mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, State.mxcsr));
+  ubfx(ARMEmitter::Size::i64Bit, TMP3, TMP1, 23, 1);
+  bfi(ARMEmitter::Size::i64Bit, TMP2, TMP3, 13, 1);
+  ubfx(ARMEmitter::Size::i64Bit, TMP3, TMP1, 22, 1);
+  bfi(ARMEmitter::Size::i64Bit, TMP2, TMP3, 14, 1);
+  ubfx(ARMEmitter::Size::i64Bit, TMP3, TMP1, 24, 1);
+  bfi(ARMEmitter::Size::i64Bit, TMP2, TMP3, 15, 1);
+  ubfx(ARMEmitter::Size::i64Bit, TMP3, TMP1, 19, 1);
+  bfi(ARMEmitter::Size::i64Bit, TMP2, TMP3, 6, 1);
+  str(TMP2.W(), STATE_PTR(CpuStateFrame, State.mxcsr));
+
+  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = true, .SetPredRegs = true});
 
   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
   // using the call-ret stack to avoid unbalancing it.
@@ -131,8 +150,17 @@ void Dispatcher::EmitDispatcher() {
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
 
+  if (CTX->CallRetEpochEnabled()) {
+    ldr(TMP1, REG_CALLRET_SP, 0x10);
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
+    add(TMP3, STATE, TMP3);
+    ldar(TMP3, TMP3);
+    sub(TMP1, TMP1, TMP3);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  }
+
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
-  add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+  add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, CTX->CallRetEntrySize());
   ret(TMP2);
 
   // Enter JIT
@@ -250,8 +278,26 @@ void Dispatcher::EmitDispatcher() {
     ret();
   }
 
+  // The guest's MXCSR status flags live in the FPSR cumulative bits while the JIT runs (SupportsFloatExceptions). FEX's
+  // own C++ code (compiler, linker, code invalidation) sets host flags in them as it goes, inexact above all, which the
+  // guest would then read as its own: keep the guest's FPSR on the host stack across such a call.
+  auto SaveGuestFPSR = [&](ARMEmitter::XRegister TmpReg) {
+    if (CTX->HostFeatures.SupportsFloatExceptions) {
+      mrs(TmpReg, ARMEmitter::SystemRegister::FPSR);
+      str<ARMEmitter::IndexType::PRE>(TmpReg, ARMEmitter::Reg::rsp, -16);
+    }
+  };
+  auto RestoreGuestFPSR = [&](ARMEmitter::XRegister TmpReg) {
+    if (CTX->HostFeatures.SupportsFloatExceptions) {
+      ldr<ARMEmitter::IndexType::POST>(TmpReg, ARMEmitter::Reg::rsp, 16);
+      msr(ARMEmitter::SystemRegister::FPSR, TmpReg);
+    }
+  };
+
   // Clobbers TMP1/2
   auto EmitSignalGuardedRegion = [&](auto Body) {
+    SaveGuestFPSR(TMP1);
+
 #ifndef _WIN32
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
     add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
@@ -265,6 +311,9 @@ void Dispatcher::EmitDispatcher() {
 #endif
 
     Body();
+
+    // TMP1 holds the branch target here
+    RestoreGuestFPSR(TMP2);
 
 #ifdef ARCHITECTURE_arm64ec
     ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
@@ -487,7 +536,10 @@ void Dispatcher::EmitDispatcher() {
 
     // load static regs
     FillStaticRegs();
-    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CTX->CallRetEntrySize());
+    if (CTX->CallRetEpochEnabled()) {
+      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, 0x10);
+    }
 
     // Now go back to the regular dispatcher loop
     (void)b(&LoopTop);
@@ -647,12 +699,14 @@ void Dispatcher::EmitDispatcher() {
     ThreadDispatchRemoveCodeEntry = GetCursorAddress<uint64_t>();
 
     // Arguments are already in x0, x1. Just jump to the handler.
+    SaveGuestFPSR(ARMEmitter::XReg::x2);
     ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadRemoveCodeEntryFromJIT));
     if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
       GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
     } else {
       blr(ARMEmitter::Reg::r2);
     }
+    RestoreGuestFPSR(ARMEmitter::XReg::x1);
 
     FillStaticRegs({
       .OptionalReg = ARMEmitter::Reg::r1,

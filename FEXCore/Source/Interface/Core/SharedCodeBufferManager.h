@@ -126,6 +126,10 @@ public:
   // Subsequent calls to GetLatest will point to the returned buffer.
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
 
+  // Allocate a CodeBuffer that stays out of the sharing: GetLatest keeps returning the shared one, so no other
+  // thread compiles into it or runs its blocks. For a thread whose code carries its own debug breakpoints.
+  fextl::shared_ptr<CodeBuffer> AllocatePrivateCodeBuffer();
+
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
 private:

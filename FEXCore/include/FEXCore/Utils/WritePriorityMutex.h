@@ -21,6 +21,19 @@
 #include <FEXCore/Utils/SpinWaitLock.h>
 
 namespace FEXCore::Utils::WritePriorityMutex {
+#ifdef ARCHITECTURE_arm64
+// Highball (2026-10-19): how long a waiter spins on WFE before it sleeps: HB_FEX_WFE_US microseconds (default 10)
+FEX_DEFAULT_VISIBILITY extern uint64_t HbSpinCycles;
+FEX_DEFAULT_VISIBILITY uint64_t HbComputeSpinCycles();
+static inline uint64_t SpinDurationCycles() {
+  uint64_t Cycles = __atomic_load_n(&HbSpinCycles, __ATOMIC_RELAXED);
+  if (!Cycles) {
+    Cycles = HbComputeSpinCycles();
+    __atomic_store_n(&HbSpinCycles, Cycles, __ATOMIC_RELAXED);
+  }
+  return Cycles;
+}
+#endif
 
 // A custom mutex that prioritizes exclusive locks.
 // In highly contested scenarios, this can help minimize overall contention time.
@@ -325,7 +338,7 @@ private:
 #ifdef ARCHITECTURE_arm64
     const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
     auto Now = Begin;
-    const auto Duration = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency / CYCLECOUNT_DIVISOR;
+    const auto Duration = SpinDurationCycles();
 
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
@@ -357,7 +370,7 @@ private:
     //  - Don't add read-waiters bit on failure, return false.
     const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
     auto Now = Begin;
-    const auto Duration = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency / CYCLECOUNT_DIVISOR;
+    const auto Duration = SpinDurationCycles();
 
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);

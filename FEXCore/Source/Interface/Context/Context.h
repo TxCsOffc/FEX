@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <FEXCore/Utils/SHMStats.h>
+#include <array>
 
 #include "Common/JitSymbols.h"
 #include "Interface/Core/CPUBackend.h"
@@ -14,15 +16,18 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/unordered_map.h>
 #include <FEXCore/fextl/vector.h>
+#include <span>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -152,6 +157,8 @@ public:
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  bool RestoreStringOpProgressFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs) override;
+  void SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t* DR, uint64_t DR7) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
 
@@ -225,7 +232,119 @@ public:
   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+  bool SMCMarkPageCode(uint64_t Page, uint64_t Start, uint64_t Length, uint8_t* Mask) override;
+  void RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+  void SetCallRetResetSink(CallRetResetSink* Sink) override {
+    HbCallRetSink = Sink;
+  }
+  void ResetThreadCallRetStack(FEXCore::Core::InternalThreadState* Thread) override;
+  CallRetResetSink* HbCallRetSink {}; // protected by CodeInvalidationMutex (exclusive)
+  // Highball HB_FEX_SMC_HOT_MAXINST: pages write faults invalidated, with when (cycle counter); a direct-mapped table
+  // written under CodeInvalidationMutex exclusive, read by compiles under it shared
+  struct HbHotPage {
+    uint64_t Page;
+    uint64_t Stamp;
+  };
+  std::array<HbHotPage, 8192> HbHotPages {};
+  int HbMarkSMCPage(uint64_t Page) override {
+    auto& E = HbHotPages[(Page >> 12) % HbHotPages.size()];
+    const uint64_t Now = FEXCore::SHMStats::GetCycleCounter();
+    int Result = 0;
+    // Highball HB_FEX_SMC_INLINE: a second write fault on the page within the window makes it an inline page
+    if (SMCInlineEnabled() && E.Page == Page && Now - E.Stamp < SMCInlineWindow()) {
+      if (HbInlinePages.size() < SMCInlineMaxPages()) {
+        HbInlinePages.insert(Page);
+        Result = 1;
+      } else {
+        Result = 2;
+      }
+    }
+    E.Page = Page;
+    E.Stamp = Now;
+    return Result;
+  }
+  // Highball HB_FEX_SMC_INLINE (2026-10-30): pages the guest keeps rewriting stop being write-protected. Each fault there
+  // cost a signal, two protection changes and an invalidation of the whole page under the exclusive compilation lock,
+  // and a copy protection that rewrites its own code around every trap paid that thousands of times a second. Every
+  // block touching an inline page checks its instruction bytes before running them instead (the check SMCChecks=full
+  // emits), so a write costs nothing and only code that really changed is translated again. A page joins on its second
+  // write fault within HB_FEX_SMC_INLINE_MS (default 2000) and stays; it holds no code when it joins (the fault
+  // invalidates it first). Written under CodeInvalidationMutex exclusive, read by compiles under it shared.
+  // HB_FEX_SMC_INLINE_MAX caps the set (default 65536 pages, 256 MB of guest code; FH6 v4 measured ~1,360 faults/s
+  // left on pages that never joined under the first cap of 4096)
+  static size_t SMCInlineMaxPages() {
+    static const size_t Max = [] {
+      const char* Setting = std::getenv("HB_FEX_SMC_INLINE_MAX");
+      return Setting && Setting[0] ? static_cast<size_t>(strtoull(Setting, nullptr, 10)) : size_t {65536};
+    }();
+    return Max;
+  }
+  // Highball (2026-10-30, diagnosis): entry points compiled before, a direct-mapped table of 4M slots, so the profile
+  // can tell a translation of code seen before (nsame) from a first one (ndiff); filled only with FEX_PROFILESTATS
+  fextl::vector<uint64_t> HbCompiledRips;
+  fextl::vector<uintptr_t> HbCompiledMaps; // v15: the map each slot's entry was inserted into
+  fextl::vector<uint64_t> HbCompiledHashes; // v18: the hash of the bytes compiled at each entry point last time
+  fextl::set<uint64_t> HbInlinePages;
+  bool SMCInlineEnabled() const {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_SMC_INLINE");
+      return Setting && Setting[0] == '1';
+    }();
+    // Code from the disk cache carries no byte checks, so it may not land on an inline page
+    return Enabled && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && !DiskCache.IsReadingDiskCache();
+#else
+    return false;
+#endif
+  }
+  static uint64_t HbPrivateChurnThreshold() {
+    static const uint64_t Threshold = [] {
+      const char* Setting = std::getenv("HB_FEX_PRIVATE_CHURN");
+      return Setting && Setting[0] ? strtoull(Setting, nullptr, 10) : 0ULL;
+    }();
+    return Threshold;
+  }
+  static uint64_t SMCInlineWindow() {
+    static const uint64_t Window = [] {
+      const char* Setting = std::getenv("HB_FEX_SMC_INLINE_MS");
+      const uint64_t Ms = Setting && Setting[0] ? strtoull(Setting, nullptr, 10) : 2000ULL;
+      return FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * (Ms ? Ms : 1) / 1000;
+    }();
+    return Window;
+  }
+  void HbEraseBlockEntries(uint64_t Entry, uint64_t Block) override;
+  bool HbRemovePrivateBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) override;
+  bool SMCInlineBlockRemoveEnabled() const {
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_SMC_INLINE_BLOCK_REMOVE");
+      return Setting && Setting[0] == '1';
+    }();
+    return Enabled && SMCInlineEnabled();
+  }
+  uint64_t HbNextInlinePage(uint64_t Address) const override {
+    const auto It = HbInlinePages.lower_bound(Address & ~0xFFFULL);
+    return It == HbInlinePages.end() ? ~0ULL : *It;
+  }
+  bool HbIsInlinePage(uint64_t Address) const override {
+    return !HbInlinePages.empty() && HbInlinePages.contains(Address & ~0xFFFULL);
+  }
+  bool HbTouchesInlinePage(const auto& Pages) const {
+    if (HbInlinePages.empty()) {
+      return false;
+    }
+    for (uint64_t Page : Pages) {
+      if (HbInlinePages.contains(Page & ~0xFFFULL)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  bool HbIsHotSMCPage(uint64_t Address, uint64_t WindowCycles) const {
+    const uint64_t Page = Address & ~0xFFFULL;
+    const auto& E = HbHotPages[(Page >> 12) % HbHotPages.size()];
+    return E.Page == Page && FEXCore::SHMStats::GetCycleCounter() - E.Stamp < WindowCycles;
+  }
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }
@@ -375,6 +494,71 @@ public:
     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
   } Config;
 
+  bool CallRetEpochEnabled() const {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_CALLRET_EPOCH");
+      return Setting && Setting[0] == '1';
+    }();
+    return Enabled;
+#else
+    return false;
+#endif
+  }
+
+  bool FastLegacyUDEnabled() const {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_FAST_LEGACY_UD");
+      return Setting && Setting[0] == '1';
+    }();
+    return Enabled && Config.Is64BitMode;
+#else
+    return false;
+#endif
+  }
+
+  bool FastPrefixUDEnabled() const {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_FAST_PREFIX_UD");
+      return Setting && Setting[0] == '1';
+    }();
+    return Enabled && Config.Is64BitMode;
+#else
+    return false;
+#endif
+  }
+
+  bool RetireFaultBlocksEnabled() const {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Faults = std::getenv("HB_FEX_SMC_RETIRE_FAULTS");
+      const char* Retire = std::getenv("HB_FEX_SMC_RETIRE");
+      return Faults && Faults[0] == '1' && Retire && Retire[0] == '1';
+    }();
+    return Enabled && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_NONE;
+#else
+    return false;
+#endif
+  }
+
+  bool CompiledRangesEnabled() const {
+#ifdef ARCHITECTURE_arm64ec
+    static const bool Enabled = [] {
+      const char* Setting = std::getenv("HB_FEX_SMC_COMPILED_RANGES");
+      return Setting && Setting[0] == '1';
+    }();
+    return Enabled && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_NONE;
+#else
+    return false;
+#endif
+  }
+
+  int32_t CallRetEntrySize() const {
+    return CallRetEpochEnabled() ? 0x20 : 0x10;
+  }
+
   bool SoftwareRNGEnabled() const {
     return Config.SoftwareRNG() && HostRNGAvailable;
   }
@@ -430,6 +614,10 @@ public:
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // Highball smc-retire
+  static uint64_t HashCodeRanges(std::span<const std::pair<uint64_t, uint64_t>> Ranges);
+  uintptr_t ReinstateRetired(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+  uint64_t HbInvalidInstLength(uint64_t Address);
 
   FEXCore::JITSymbols Symbols;
 

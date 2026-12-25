@@ -348,7 +348,9 @@ void OpDispatchBuilder::FTSTF64(OpcodeArgs) {
   StoreX87FIP(Op);
 }
 
-void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
+// The reduced precision compares raise no x87 invalid flag, so Quiet changes nothing here
+void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice,
+                                 [[maybe_unused]] bool Quiet) {
   Ref arg {};
   Ref b {};
 

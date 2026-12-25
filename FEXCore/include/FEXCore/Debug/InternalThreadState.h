@@ -2,6 +2,7 @@
 #pragma once
 
 #include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/DebugRegisters.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/Utils/LongJump.h>
@@ -105,6 +106,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   FEXCore::SHMStats::ThreadStats* ThreadStats {};
 
   UnalignedExclusiveStore ExclusiveStore;
+
+  // The breakpoints compiled into this thread's code, from its DR0-DR3 and DR7 (ContextImpl::SetDebugRegisters)
+  FEXCore::X86State::DebugBreakpoints DebugBreakpoints {};
 
   ///< Data pointer for exclusive use by the frontend
   void* FrontendPtr;

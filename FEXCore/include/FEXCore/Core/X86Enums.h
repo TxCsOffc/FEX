@@ -128,6 +128,12 @@ enum X86TrapNo : uint32_t {
   X86_TRAPNO_IRET = 32,     // IRET exception
 };
 
+// brk immediates the JIT executes for a guest divide error (#DE) when HostFeatures::EmitDivideTraps is set, at the
+// host PC of the faulting DIV/IDIV with the guest state untouched. The frontend raises its own exception for them
+// (Windows: STATUS_INTEGER_DIVIDE_BY_ZERO for a zero divisor, STATUS_INTEGER_OVERFLOW for a quotient that does not fit).
+constexpr uint16_t DIVIDE_TRAP_ZERO = 0xDE00;
+constexpr uint16_t DIVIDE_TRAP_OVERFLOW = 0xDE01;
+
 // X86 page fault error code bits
 // Populates siginfo gregs[REG_ERR]
 enum X86PageFaultBit : uint32_t {

@@ -21,3 +21,9 @@ EXPORTS
   ThreadInit
   ThreadTerm
   UpdateProcessorInformation
+  GetX87State
+  KeepX64DebugRegisters
+  GetX64Mxcsr
+  SetX64Mxcsr
+  GuestProtection
+  GuestProtectionRange

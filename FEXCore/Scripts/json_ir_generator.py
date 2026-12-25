@@ -643,6 +643,7 @@ def print_ir_allocator_helpers():
                       "\t\tauto Op = reinterpret_cast<T*>(DualListData.DataAllocate(Size));\n"
                       "\t\tmemset(Op, 0, Size);\n"
                       "\t\tOp->Header.Op = T2;\n"
+                      "\t\tNoteGuestMemoryWrite(T2);\n"
                       "\t\treturn IRPair<T>{Op, CreateNode(&Op->Header)};\n"
                       "\t}\n\n")
 

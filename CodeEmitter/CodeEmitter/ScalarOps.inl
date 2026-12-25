@@ -1004,6 +1004,18 @@ public:
   void fcmp(SRegister rn, SRegister rm) {
     FloatCompare(0, 0, 0b00, 0b00, 0b00000, rn.V(), rm.V());
   }
+
+  // Floating-point signalling compare: a quiet NaN operand raises Invalid Operation too (x86 COMISS/COMISD)
+  void fcmpe(ScalarRegSize Size, VRegister rn, VRegister rm) {
+    LOGMAN_THROW_A_FMT(Size != ScalarRegSize::i8Bit, "8-bit destination not supported");
+
+    const auto ConvertedSize = Size == ARMEmitter::ScalarRegSize::i64Bit ? 0b01 :
+                               Size == ARMEmitter::ScalarRegSize::i32Bit ? 0b00 :
+                               Size == ARMEmitter::ScalarRegSize::i16Bit ? 0b11 :
+                                                                           0;
+
+    FloatCompare(0, 0, ConvertedSize, 0b00, 0b10000, rn, rm);
+  }
   ///< Compare to #0.0
   void fcmp(SRegister rn) {
     FloatCompare(0, 0, 0b00, 0b00, 0b01000, rn.V(), VReg::v0);

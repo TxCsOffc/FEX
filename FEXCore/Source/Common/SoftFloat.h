@@ -232,6 +232,93 @@ struct FEX_PACKED X80SoftFloat {
 #endif
   }
 
+  struct FPREMInfo {
+    uint8_t Quotient;     // the low three bits of the quotient, for C0 (Q2), C3 (Q1) and C1 (Q0)
+    bool Partial;         // C2: the exponent difference was 64 or more and only part of it was reduced
+    bool DenormalOperand; // DE
+  };
+
+  // FPREM (RoundNearest false) and FPREM1 (true) as the Intel SDM defines them. The remainder is exact: with an
+  // exponent difference D below 64, Q is the whole quotient (truncated, or rounded to nearest even for FPREM1) and
+  // ST(0) - Q * ST(1) is computed in integers; from 64 on, the instruction reduces ST(0) by a multiple of
+  // ST(1) * 2^(D - N) and sets C2, and the program loops. N is 32 + D mod 32, as AMD documents it. Operands that are
+  // NaN, infinite or zero take SoftFloat's IEEE remainder, which gives the x87 results for them.
+  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat
+  FPREM(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs, bool RoundNearest, FPREMInfo* Info) {
+    const auto Unsupported = [](const X80SoftFloat& v) {
+      return v.Top.Exponent != 0 && !(v.Significand & 0x8000'0000'0000'0000ULL);
+    };
+    const auto Denormal = [](const X80SoftFloat& v) {
+      return v.Top.Exponent == 0 && v.Significand != 0;
+    };
+    *Info = {0, false, Denormal(lhs) || Denormal(rhs)};
+
+    if (Unsupported(lhs) || Unsupported(rhs)) {
+      // An unnormal, pseudo-NaN or pseudo-infinity: invalid, the real indefinite
+      softfloat_raiseFlags(state, softfloat_flag_invalid);
+      return X80SoftFloat(1, 0x7FFF, 0xC000'0000'0000'0000ULL);
+    }
+    if (lhs.Top.Exponent == 0x7FFF || rhs.Top.Exponent == 0x7FFF || (lhs.Top.Exponent == 0 && lhs.Significand == 0) ||
+        (rhs.Top.Exponent == 0 && rhs.Significand == 0)) {
+      return extF80_rem(state, lhs, rhs);
+    }
+
+    // Both finite and nonzero: unbiased exponents of the normalised significands
+    const auto Normalise = [](const X80SoftFloat& v, uint64_t* Sig) {
+      int32_t Exp = (v.Top.Exponent ? v.Top.Exponent : 1) - 16383;
+      uint64_t M = v.Significand;
+      const int Shift = std::countl_zero(M);
+      *Sig = M << Shift;
+      return Exp - Shift;
+    };
+    uint64_t SigA, SigB;
+    const int32_t ExpA = Normalise(lhs, &SigA);
+    const int32_t ExpB = Normalise(rhs, &SigB);
+    const int32_t D = ExpA - ExpB;
+    bool Negate = false;
+    uint64_t Rem;
+    int32_t RemExp; // the remainder is Rem * 2^RemExp
+
+    if (D < 0) {
+      // |ST(0)| < |ST(1)|: Q is 0, or 1 for FPREM1 when |ST(0)| > |ST(1)| / 2
+      if (!RoundNearest || D < -1 || SigA <= SigB) {
+        return lhs;
+      }
+      Rem = SigB - (SigA - SigB); // D == -1: |ST(1)| is 2 * SigB in the units of ST(0)
+      RemExp = ExpA - 63;
+      Negate = true;
+      Info->Quotient = 1;
+    } else {
+      const int32_t N = D < 64 ? D : 32 + D % 32;
+      const unsigned __int128 Dividend = static_cast<unsigned __int128>(SigA) << N;
+      uint64_t Q = static_cast<uint64_t>(Dividend / SigB);
+      Rem = static_cast<uint64_t>(Dividend % SigB);
+      RemExp = ExpB - 63 + (D - N);
+      if (D >= 64) {
+        Info->Partial = true;
+      } else if (RoundNearest && (Rem > SigB - Rem || (Rem == SigB - Rem && (Q & 1)))) {
+        Q += 1;
+        Rem = SigB - Rem;
+        Negate = true;
+      }
+      Info->Quotient = Q & 7;
+    }
+
+    const uint16_t Sign = lhs.Top.Sign ^ (Negate ? 1 : 0);
+    if (Rem == 0) {
+      return X80SoftFloat(lhs.Top.Sign, 0, 0);
+    }
+    const int Shift = std::countl_zero(Rem);
+    int32_t Biased = RemExp + (63 - Shift) + 16383;
+    uint64_t Sig = Rem << Shift;
+    if (Biased <= 0) {
+      // A denormal result, still exact: the remainder is a multiple of the divisor's least significant bit
+      Sig >>= (1 - Biased);
+      Biased = 0;
+    }
+    return X80SoftFloat(Sign, static_cast<uint16_t>(Biased), Sig);
+  }
+
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FRNDINT(softfloat_state* state, const X80SoftFloat& lhs) {
     return extF80_roundToInt(state, lhs, state->roundingMode, false);
   }
@@ -306,15 +393,34 @@ struct FEX_PACKED X80SoftFloat {
 #endif
   }
 
+  // The x87 compare: unordered when an operand is a NaN or has an unsupported encoding (an unnormal, pseudo-NaN or
+  // pseudo-infinity: a nonzero exponent without the integer bit). Only a signalling NaN or an unsupported encoding
+  // raises invalid here, as FUCOM does; FCOM, FICOM and FTST raise it for a quiet NaN too, in the opcode dispatcher.
   FEXCORE_PRESERVE_ALL_ATTR static void
   FCMP(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs, bool* eq, bool* lt, bool* nan) {
+    const auto Unsupported = [](const X80SoftFloat& v) {
+      return v.Top.Exponent != 0 && !(v.Significand & 0x8000'0000'0000'0000ULL);
+    };
+    const auto IsNaN = [](const X80SoftFloat& v) {
+      return v.Top.Exponent == 0x7FFF && (v.Significand & 0x7FFF'FFFF'FFFF'FFFFULL) != 0;
+    };
+    const auto Signalling = [&](const X80SoftFloat& v) {
+      return Unsupported(v) || (IsNaN(v) && !(v.Significand & 0x4000'0000'0000'0000ULL));
+    };
+
+    if (Unsupported(lhs) || Unsupported(rhs) || IsNaN(lhs) || IsNaN(rhs)) {
+      if (Signalling(lhs) || Signalling(rhs)) {
+        softfloat_raiseFlags(state, softfloat_flag_invalid);
+      }
+      *eq = false;
+      *lt = false;
+      *nan = true;
+      return;
+    }
+
     *eq = extF80_eq(state, lhs, rhs);
     *lt = extF80_lt(state, lhs, rhs);
-
-    // Use IEEE 754 semantics: unordered if neither <, =, nor > is true
-    // This is more reliable than custom NaN detection
-    bool gt = !(*eq) && !(*lt) && extF80_le(state, rhs, lhs);
-    *nan = !(*eq) && !(*lt) && !gt;
+    *nan = false;
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FSCALE(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {

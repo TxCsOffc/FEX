@@ -450,6 +450,14 @@ Ref OpDispatchBuilder::ReconstructX87StateFromFSW_Helper(Ref FSW) {
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(IE);
+  SetRFLAG<FEXCore::X86State::X87FLAG_DE_LOC>(_Bfe(OpSize::i32Bit, 1, 1, FSW));
+  SetRFLAG<FEXCore::X86State::X87FLAG_ZE_LOC>(_Bfe(OpSize::i32Bit, 1, 2, FSW));
+  SetRFLAG<FEXCore::X86State::X87FLAG_OE_LOC>(_Bfe(OpSize::i32Bit, 1, 3, FSW));
+  SetRFLAG<FEXCore::X86State::X87FLAG_UE_LOC>(_Bfe(OpSize::i32Bit, 1, 4, FSW));
+  SetRFLAG<FEXCore::X86State::X87FLAG_PE_LOC>(_Bfe(OpSize::i32Bit, 1, 5, FSW));
+  SetRFLAG<FEXCore::X86State::X87FLAG_SF_LOC>(_Bfe(OpSize::i32Bit, 1, 6, FSW));
+  // ES is taken from the image as the hardware does: a loaded ES with an unmasked flag is pending
+  SetRFLAG<FEXCore::X86State::X87FLAG_ES_LOC>(_Bfe(OpSize::i32Bit, 1, 7, FSW));
   return Top;
 }
 
@@ -635,6 +643,8 @@ void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {
   _StackForceSlow();
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
+  // Clearing a mask makes an already flagged exception pending
+  X87UpdateErrorSummary(NewFCW);
 }
 
 void OpDispatchBuilder::FXCH(OpcodeArgs) {
@@ -656,7 +666,7 @@ void OpDispatchBuilder::X87FYL2X(OpcodeArgs, bool IsFYL2XP1) {
   StoreX87FIP(Op);
 }
 
-void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
+void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice, bool Quiet) {
   Ref arg {};
   Ref b {};
 
@@ -708,9 +718,11 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
     SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(Constant(0));
   }
 
-  // Set Invalid Operation flag when unordered (NaN comparison)
-  // The x87 exception flags are sticky. Preserve earlier result
-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  // FCOM, FCOMI and FICOM raise invalid for any NaN; the compare itself raised it already for a signalling NaN or an
+  // unsupported encoding, which is all FUCOM and FUCOMI raise it for. The x87 exception flags are sticky.
+  if (!Quiet) {
+    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  }
 
   if (PopTwice) {
     _PopStackDestroy();
@@ -793,7 +805,59 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
   auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
   FSW = _Or(OpSize::i64Bit, FSW, IE);
 
+  // The other exception flags, the stack fault bit, the error summary and the busy bit (which mirrors ES)
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_DE_LOC), 1);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_ZE_LOC), 2);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_OE_LOC), 3);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_UE_LOC), 4);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_PE_LOC), 5);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_SF_LOC), 6);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_ES_LOC), 7);
+  FSW = _Orlshl(OpSize::i64Bit, FSW, GetRFLAG(FEXCore::X86State::X87FLAG_ES_LOC), 15);
+
   return FSW;
+}
+
+// ES/B from the flags and the masks; used when the masks change (FLDCW) and when a status word is loaded
+void OpDispatchBuilder::X87UpdateErrorSummary(Ref FCW) {
+  Ref Flags = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
+  Flags = _Orlshl(OpSize::i32Bit, Flags, GetRFLAG(FEXCore::X86State::X87FLAG_DE_LOC), 1);
+  Flags = _Orlshl(OpSize::i32Bit, Flags, GetRFLAG(FEXCore::X86State::X87FLAG_ZE_LOC), 2);
+  Flags = _Orlshl(OpSize::i32Bit, Flags, GetRFLAG(FEXCore::X86State::X87FLAG_OE_LOC), 3);
+  Flags = _Orlshl(OpSize::i32Bit, Flags, GetRFLAG(FEXCore::X86State::X87FLAG_UE_LOC), 4);
+  Flags = _Orlshl(OpSize::i32Bit, Flags, GetRFLAG(FEXCore::X86State::X87FLAG_PE_LOC), 5);
+  Ref Pending = _And(OpSize::i32Bit, _Andn(OpSize::i32Bit, Flags, FCW), Constant(0x3f));
+  Ref ES = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::NEQ, Pending, Constant(0), Constant(1), Constant(0));
+  SetRFLAG<FEXCore::X86State::X87FLAG_ES_LOC>(ES);
+}
+
+// #MF: an unmasked x87 exception flagged by an earlier instruction is delivered before the next waiting x87
+// instruction or FWAIT executes; the fault reports that instruction's address
+void OpDispatchBuilder::X87CheckPendingException(OpcodeArgs) {
+  const auto GPRSize = GetGPROpSize();
+  Ref ES = _LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_ES_LOC);
+  auto Pending = CondJump(ES);
+  auto FaultBlock = CreateNewCodeBlockAtEnd();
+  auto ContinueBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetTrueJumpTarget(Pending, FaultBlock);
+  SetFalseJumpTarget(Pending, ContinueBlock);
+
+  SetCurrentCodeBlock(FaultBlock);
+  StartNewBlock();
+  _StoreContextGPR(GPRSize, GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
+  Break(FEXCore::IR::BreakDefinition {
+    .ErrorRegister = 0,
+    .Signal = Core::FAULT_SIGFPE,
+    .TrapNumber = X86State::X86_TRAPNO_MF,
+    .si_code = 0,
+  });
+
+  SetCurrentCodeBlock(ContinueBlock);
+  StartNewBlock();
+}
+
+void OpDispatchBuilder::X87FWAIT(OpcodeArgs) {
+  X87CheckPendingException(Op);
 }
 
 // Store Status Word
@@ -810,8 +874,16 @@ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
 }
 
 void OpDispatchBuilder::FNCLEX(OpcodeArgs) {
-  // Clear the exception flag bit
-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Constant(0));
+  // Clear the exception flags, the stack fault bit and the error summary
+  auto Zero = _Constant(0);
+  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_DE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_ZE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_OE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_UE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_PE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_SF_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_ES_LOC>(Zero);
 }
 
 void OpDispatchBuilder::FNINIT(OpcodeArgs) {
@@ -840,6 +912,13 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Zero);
   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Zero);
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_DE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_ZE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_OE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_UE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_PE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_SF_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_ES_LOC>(Zero);
 
   // fninit resets the FIP.
   _StoreContextGPR(OpSize::i64Bit, _Constant(0), offsetof(FEXCore::Core::CPUState, FIP));

@@ -10,6 +10,8 @@ $end_info$
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 
+#include <cstdlib>
+
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 
@@ -19,6 +21,15 @@ GuestToHostMap::GuestToHostMap()
   BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
   // Setup our PMR map.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  // Highball smc-retire: opt-in (HB_FEX_SMC_RETIRE=1, see smc-precise's HB_FEX_SMC_REPLAY). Preallocated here so the
+  // write fault path never allocates (about 2 MB per code buffer).
+  if (const char* Retire = getenv("HB_FEX_SMC_RETIRE"); Retire && Retire[0] == '1') {
+    if (const char* Sets = getenv("HB_FEX_SMC_GRAVE_SETS"); Sets && Sets[0]) {
+      GraveSets = std::max<size_t>(1, strtoull(Sets, nullptr, 10));
+    }
+    Retired.resize(GraveSets * GRAVE_WAYS);
+    PurgeStamps.resize(PURGE_SLOTS);
+  }
 }
 
 LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
@@ -106,6 +117,11 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   // All code is gone, clear the block list
   BlockList.clear();
+  // and the retired blocks (Highball smc-retire)
+  for (auto& R : Retired) {
+    R.Address = 0;
+  }
+  ClearGeneration++;
 }
 
 } // namespace FEXCore

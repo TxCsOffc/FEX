@@ -520,7 +520,9 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, 
     BranchEmit.b(BranchOffset);
   }
 
+  FEXCore::Context::HbJitWrite(true);
   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+  FEXCore::Context::HbJitWrite(false);
   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
 }
 
@@ -531,7 +533,9 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
   // Restore branch +2 instructions to jump to the linker block
   BranchEmit.b(0x2);
 
+  FEXCore::Context::HbJitWrite(true);
   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
+  FEXCore::Context::HbJitWrite(false);
   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
 
   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
@@ -550,8 +554,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   } else {
     {
       // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+      const uint64_t LockBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
       auto lk_inval =
         GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+      if (Thread->ThreadStats) {
+        Thread->ThreadStats->AccumulatedLinkLockWaitTime += FEXCore::SHMStats::GetCycleCounter() - LockBegin;
+      }
       HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
     }
     if (!HostCode) {
@@ -564,6 +572,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     }
   }
 
+#ifdef ARCHITECTURE_arm64ec
+  // An uncached fault entry must be fetched again on the next branch. A handler
+  // may rewrite it and continue elsewhere without creating a tracked code page.
+  if (HostCode == Frame->Pointers.GuestSignal_SynchronousFault) {
+    return HostCode;
+  }
+#endif
+
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
@@ -574,10 +590,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
 
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+  const uint64_t LinkLockBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
   auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
 
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
+  if (Thread->ThreadStats) {
+    Thread->ThreadStats->AccumulatedLinkLockWaitTime += FEXCore::SHMStats::GetCycleCounter() - LinkLockBegin;
+  }
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
@@ -598,10 +618,13 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
         GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
     }
 
+    FEXCore::Context::HbJitWrite(true);
     std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+    FEXCore::Context::HbJitWrite(false);
     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
   } else {
     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+    FEXCore::Context::HbJitWrite(true);
     std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
     // Make memory write visible to other threads reading the same location
@@ -612,6 +635,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
     LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
     std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
+    FEXCore::Context::HbJitWrite(false);
     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
 
     Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
@@ -628,8 +652,10 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   , HostSupportsSVE128 {ctx->HostFeatures.SupportsSVE128()}
   , HostSupportsSVE256 {ctx->HostFeatures.SupportsSVE256()}
   , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX() && ctx->HostFeatures.SupportsSVE256()}
-  , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
+  , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0 && !FEXCore::Context::HbLazyAFP} // RPRES needs AH
   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
+  , HostSupportsAH {ctx->HostFeatures.SupportsAFP != 0 && !FEXCore::Context::HbLazyAFP}
+  , HostSupportsFloatExceptions {ctx->HostFeatures.SupportsFloatExceptions != 0}
   , CTX {ctx}
   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
 
@@ -793,9 +819,14 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
 #ifdef _WIN32
   static constexpr uint16_t SuspendMagic {0xCAFE};
 
-  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+  // SuspendDoorbell and the debug events in one load: the trap handler tells them apart
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, DebugRegistersQueued) ==
+                offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) + sizeof(uint32_t));
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, DebugEventsPad) + sizeof(uint16_t) ==
+                offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) + sizeof(uint64_t));
+  ldr(TMP2, STATE_PTR(CpuStateFrame, SuspendDoorbell));
   ARMEmitter::ForwardLabel l_NoSuspend;
-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_NoSuspend);
   brk(SuspendMagic);
   (void)Bind(&l_NoSuspend);
 #endif
@@ -862,6 +893,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   this->DebugData = DebugData;
   this->IR = IR;
   RequiresFarARM64Jumps = false;
+  DebugWatchActive = ThreadState->DebugBreakpoints.NumWatch != 0;
   SSANodeMultiplier = 24;
 
   // Prepare restart via long jump in case branch encoding fails.
@@ -1105,6 +1137,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Beginning of emission is guaranteed to be offset zero. So the code data size is just the current cursor offset.
   CodeData.Size = GetCursorOffset();
+  // v18 (diagnosis): dhit = bytes used in this thread's current code buffer (absolute)
+  if (ThreadState->ThreadStats) {
+    ThreadState->ThreadStats->AccumulatedDiskCacheHitCount = CurrentCodeBuffer->AllocatedSpaceUsed();
+  }
 
   // Finalize and write block tail data
   JITBlockTail.Size = CodeData.Size;
@@ -1136,7 +1172,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
 
     // Copy over CodeBuffer contents
+    FEXCore::Context::HbJitWrite(true);
     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+    FEXCore::Context::HbJitWrite(false);
   }
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
@@ -1181,7 +1219,9 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
 
   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+  FEXCore::Context::HbJitWrite(true);
   memcpy(Dest, HostBytes.data(), HostBytes.size());
+  FEXCore::Context::HbJitWrite(false);
   ClearICache(Dest, HostBytes.size());
 
   CPUBackend::CompiledCode Result;

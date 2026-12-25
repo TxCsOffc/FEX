@@ -22,4 +22,11 @@ void STDMETHODCALLTYPE BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size);
 void STDMETHODCALLTYPE BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status);
 BOOLEAN STDMETHODCALLTYPE BTCpu64IsProcessorFeaturePresent(UINT Feature);
 void STDMETHODCALLTYPE UpdateProcessorInformation(SYSTEM_CPU_INFORMATION* Info);
+// Extensions used by Wine's ntdll, not in the Windows interface
+void STDMETHODCALLTYPE GetX87State(XMM_SAVE_AREA32* FltSave);
+void STDMETHODCALLTYPE KeepX64DebugRegisters(CONTEXT* Context);
+BOOL STDMETHODCALLTYPE GetX64Mxcsr(UINT32* Mxcsr);
+BOOL STDMETHODCALLTYPE SetX64Mxcsr(UINT32 Mxcsr);
+ULONG STDMETHODCALLTYPE GuestProtection(void* Address, ULONG Prot);
+BOOL STDMETHODCALLTYPE GuestProtectionRange(void* Address, ULONG* Prot, SIZE_T* Size);
 }

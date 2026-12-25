@@ -636,27 +636,57 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
 
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
 #ifndef VIXL_SIMULATOR
-  if (EmitterCTX->HostFeatures.SupportsAFP) {
-    // Enable AFP features when filling JIT state.
+  const bool SupportsAFP = EmitterCTX->HostFeatures.SupportsAFP;
+  const bool SupportsFloatExceptions = EmitterCTX->HostFeatures.SupportsFloatExceptions;
+  if (SupportsAFP || SupportsFloatExceptions) {
     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+  }
 
+  if (SupportsAFP) {
+    // Enable AFP features when filling JIT state.
     // Enable FPCR.NEP and FPCR.AH
     // NEP(2): Changes ASIMD scalar instructions to insert in to the lower bits of the destination.
     // AH(1):  Changes NaN behaviour in some instructions. Specifically fmin, fmax.
     //
     // Additional interesting AFP bits:
     // FIZ(0): Flush Inputs to Zero
-    orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
-        (1U << 2) |   // NEP
-          (1U << 1)); // AH
+    if (FEXCore::Context::HbLazyAFP) {
+      orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 1U << 2); // NEP only (Highball HB_FEX_LAZY_AFP)
+    } else {
+      orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
+          (1U << 2) |   // NEP
+            (1U << 1)); // AH
+    }
 
     if (Options.SetFIZ) {
       // Insert MXCSR.DAZ in to FIZ
       ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
       bfxil(ARMEmitter::Size::i64Bit, TmpReg, TmpReg2, 6, 1);
     }
+  }
 
+  if (SupportsFloatExceptions) {
+    // Arm the FPCR trap enables from the guest's MXCSR exception masks (SpillStaticRegs clears them, host code must
+    // never trap). MXCSR IM(7) DM(8) ZM(9) OM(10) UM(11) PM(12) (1 = masked) -> FPCR IOE(8) IDE(15) DZE(9) OFE(10) UFE(11) IXE(12)
+    ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
+    mvn(ARMEmitter::Size::i32Bit, TmpReg2, TmpReg2);
+    lsr(ARMEmitter::Size::i32Bit, TmpReg2, TmpReg2, 7);
+    bfi(ARMEmitter::Size::i64Bit, TmpReg, TmpReg2, 8, 1);
+    lsr(ARMEmitter::Size::i32Bit, TmpReg2, TmpReg2, 1);
+    bfi(ARMEmitter::Size::i64Bit, TmpReg, TmpReg2, 15, 1);
+    lsr(ARMEmitter::Size::i32Bit, TmpReg2, TmpReg2, 1);
+    bfi(ARMEmitter::Size::i64Bit, TmpReg, TmpReg2, 9, 4);
+  }
+
+  if (SupportsAFP || SupportsFloatExceptions) {
+    // Writing FPCR costs about 4 ns on Apple cores even when nothing changes, reading it almost nothing: skip the
+    // write in the common case (no trap enable armed, AFP bits already set)
+    ARMEmitter::ForwardLabel Unchanged;
+    mrs(TmpReg2, ARMEmitter::SystemRegister::FPCR);
+    eor(ARMEmitter::Size::i64Bit, TmpReg2, TmpReg2, TmpReg);
+    (void)cbz(ARMEmitter::Size::i64Bit, TmpReg2, &Unchanged);
     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+    (void)Bind(&Unchanged);
   }
 #endif
 
@@ -680,7 +710,18 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
 
 void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
 #ifndef VIXL_SIMULATOR
-  if (EmitterCTX->HostFeatures.SupportsAFP) {
+  if (EmitterCTX->HostFeatures.SupportsAFP && FEXCore::Context::HbLazyAFP) {
+    // Highball HB_FEX_LAZY_AFP: keep NEP and FIZ for FEX's helpers (AH is never set); clear the trap enables only when one is armed
+    ARMEmitter::ForwardLabel NoTraps;
+    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+    and_(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0xff00);
+    (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &NoTraps);
+    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+    bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0x1f00);
+    bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0x8000);
+    msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+    (void)Bind(&NoTraps);
+  } else if (EmitterCTX->HostFeatures.SupportsAFP) {
     // Disable AFP features when spilling registers.
     //
     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
@@ -695,7 +736,24 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
         (1U << 2) |   // NEP
           (1U << 1) | // AH
           (1U << 0)); // FIZ
+    if (EmitterCTX->HostFeatures.SupportsFloatExceptions) {
+      // Leave the JIT with the floating-point trap enables off (IOE DZE OFE UFE IXE, IDE)
+      bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0x1f00);
+      bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0x8000);
+    }
     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+  } else if (EmitterCTX->HostFeatures.SupportsFloatExceptions) {
+    // Without AFP there is nothing to clear unless a trap enable is armed (bits 8-12 and 15; 13 and 14 are RES0), and
+    // writing FPCR is slow: test first, without touching NZCV, which is spilled below
+    ARMEmitter::ForwardLabel NoTraps;
+    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+    and_(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0xff00);
+    (void)cbz(ARMEmitter::Size::i64Bit, TmpReg, &NoTraps);
+    mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+    bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0x1f00);
+    bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 0x8000);
+    msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
+    (void)Bind(&NoTraps);
   }
 #endif
 

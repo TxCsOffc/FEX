@@ -25,3 +25,17 @@ uint64_t CycleCounterFrequency = GetCycleCounterFrequency();
 uint64_t CyclesPerNanosecond = CalculateCyclesPerNanosecond();
 #endif
 } // namespace FEXCore::Utils::SpinWaitLock
+
+#ifdef ARCHITECTURE_arm64
+#include <FEXCore/Utils/WritePriorityMutex.h>
+#include <cstdlib>
+namespace FEXCore::Utils::WritePriorityMutex {
+uint64_t HbSpinCycles = 0;
+uint64_t HbComputeSpinCycles() {
+  const char* Env = getenv("HB_FEX_WFE_US");
+  uint64_t Us = Env && Env[0] ? strtoull(Env, nullptr, 10) : 10;
+  const uint64_t Cycles = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * (Us ? Us : 1) / 1'000'000ULL;
+  return Cycles ? Cycles : 1;
+}
+} // namespace FEXCore::Utils::WritePriorityMutex
+#endif

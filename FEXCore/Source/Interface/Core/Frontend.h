@@ -74,6 +74,9 @@ public:
     return &BlockInfo;
   }
 
+  // Whether the guest memory still holds the bytes the instructions were decoded from (self-modifying code check)
+  bool DecodedCodeUnchanged() const;
+
   uint64_t DecodedMinAddress {};
   uint64_t DecodedMaxAddress {~0ULL};
 
@@ -91,6 +94,14 @@ public:
 
   void ResetExecutableRangeCache() {
     ExecutableRangeBase = ExecutableRangeEnd = 0;
+  }
+
+  // Highball: whether the current compile's entry point lies in read-write-execute memory
+  bool IsEntryWritable() const {
+    return EntryWritable;
+  }
+  bool IsEntryHot() const {
+    return EntryHot;
   }
 
 private:
@@ -158,6 +169,8 @@ private:
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
+  bool EntryWritable {};
+  bool EntryHot {};
   bool HitNonExecutableRange {};
   bool HitBadRelocation {};
   uint32_t HitBreakpoint {~0U};
@@ -191,6 +204,10 @@ private:
   uint8_t InstructionSize {};
   // Contains the full decoded instruction, unless it is a `Thunk` instruction.
   std::array<uint8_t, MAX_INST_SIZE> Instruction;
+
+  // Where each decoded instruction was read from and its bytes as they were read, in decode order
+  fextl::vector<std::pair<const uint8_t*, uint8_t>> DecodedCode;
+  fextl::vector<uint8_t> DecodedCodeBytes;
   uint8_t LastEscapePrefix {};
   FEXCore::X86Tables::DecodedInst* DecodeInst;
 

@@ -34,6 +34,21 @@ class IREmitter;
 } // namespace FEXCore::IR
 
 namespace FEXCore::Context {
+// Highball (v21, 2026-10-31): set by the Windows frontend when HB_FEX_MAPJIT=1. The engine's Wine then maps the
+// emulator's code buffers as MAP_JIT memory and a thread may write them only between HbJitWriteFn(true) and
+// HbJitWriteFn(false) (its own write-or-execute state); null means the pages are plain read-write-execute memory
+// that Wine flips between read-write and read-execute on every fault.
+FEX_DEFAULT_VISIBILITY extern void (*HbJitWriteFn)(bool Enable);
+// Highball HB_FEX_LAZY_AFP=1: the JIT sets FPCR.NEP but not FPCR.AH (no AH-dependent code: MIN/MAX and RPRES are
+// emulated), and leaving the JIT keeps NEP and FIZ (only armed trap enables are cleared, and only when one is armed),
+// so neither helper calls nor native calls write FPCR. Read when code is emitted; set by the frontend before the
+// first compile.
+FEX_DEFAULT_VISIBILITY extern bool HbLazyAFP;
+inline void HbJitWrite(bool Enable) {
+  if (HbJitWriteFn) {
+    HbJitWriteFn(Enable);
+  }
+}
 
 enum OperatingMode {
   MODE_32BIT,
@@ -86,6 +101,19 @@ public:
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< After RestoreRIPFromHostPC and the GPRs: a REP MOVS/STOS stopped at HostPC inside its copy loop moves RCX/RSI/RDI
+  ///< to the iteration the loop reached (x86 resumes it there). HostGPRs are the host X0-X30. Returns true if it did.
+  FEX_DEFAULT_VISIBILITY virtual bool
+  RestoreStringOpProgressFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs) = 0;
+
+  /**
+   * @brief Sets a thread's x86 debug registers DR0-DR3 and DR7, as a context operation hands them over
+   *
+   * DR6 is only ever produced by the emulator (the bits of a hit being delivered). The thread's breakpoints are
+   * rebuilt from the registers and its compiled code invalidated when they changed. The thread must not be running
+   * JIT code: its own native code, or another thread while it is suspended at a safe point.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void SetDebugRegisters(FEXCore::Core::InternalThreadState* Thread, const uint64_t* DR, uint64_t DR7) = 0;
   /**
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *
@@ -142,8 +170,37 @@ public:
 
   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+  // Highball smc-precise: marks Page's translated instruction bytes in Mask (FEX_PAGE_SIZE entries) and returns whether
+  // [Start, Start + Length) overlaps them (or a block whose bytes are unknown). CodeInvalidationMutex must be held.
+  FEX_DEFAULT_VISIBILITY virtual bool SMCMarkPageCode(uint64_t Page, uint64_t Start, uint64_t Length, uint8_t* Mask) = 0;
+  // Highball smc-retire: InvalidateCodeBuffersCodeRange for a write fault on code; blocks whose instruction bytes are
+  // known are kept so they come back untranslated when those bytes do. CodeInvalidationMutex must be held.
+  FEX_DEFAULT_VISIBILITY virtual void RetireCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+  // Highball (2026-10-19): with a sink set (CodeInvalidationMutex held exclusively), InvalidateThreadCachedCodeRange
+  // records the threads whose call-return stack needs clearing instead of clearing it, for the caller to clear
+  // with ResetThreadCallRetStack once the mutex is dropped. Past the sink's room it clears them itself.
+  struct CallRetResetSink {
+    FEXCore::Core::InternalThreadState* Threads[64];
+    size_t Count;
+  };
+  FEX_DEFAULT_VISIBILITY virtual void SetCallRetResetSink(CallRetResetSink* Sink) = 0;
+  // Highball (2026-10-19): a write fault invalidated the code on Page just now (HB_FEX_SMC_HOT_MAXINST)
+  // Returns 1 when the page became an inline page (HB_FEX_SMC_INLINE), 2 when it qualified but the set was full, else 0
+  FEX_DEFAULT_VISIBILITY virtual int HbMarkSMCPage(uint64_t Page) = 0;
+  // Highball HB_FEX_SMC_INLINE (2026-10-30): whether the page holding Address is no longer write-protected because every
+  // translation touching it checks its own bytes (the caller holds GetCodeInvalidationMutex, shared at least)
+  FEX_DEFAULT_VISIBILITY virtual bool HbIsInlinePage(uint64_t Address) const = 0;
+  // The first inline page at or above Address's page, ~0 when there is none (same locking as HbIsInlinePage)
+  FEX_DEFAULT_VISIBILITY virtual uint64_t HbNextInlinePage(uint64_t Address) const = 0;
+  // Erases the entries at Entry and Block from every code buffer's map (the caller holds GetCodeInvalidationMutex exclusive)
+  FEX_DEFAULT_VISIBILITY virtual void HbEraseBlockEntries(uint64_t Entry, uint64_t Block) = 0;
+  // Highball (v20): a failed byte check on a unit of Thread's private code buffer: erases Entry and Block from that
+  // buffer's map and the thread's own caches under the shared lock (no other thread can hold them). False when the
+  // thread compiles into the shared buffers.
+  FEX_DEFAULT_VISIBILITY virtual bool HbRemovePrivateBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) = 0;
+  FEX_DEFAULT_VISIBILITY virtual void ResetThreadCallRetStack(FEXCore::Core::InternalThreadState* Thread) = 0;
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void

@@ -56,9 +56,16 @@ BeginSimulation:
 .global ExitFunctionEC
 ExitFunctionEC:
   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
+  // The bits cleared come from HbExitFpcrClearMask: NEP + AH (6), the floating-point trap enables IOE DZE OFE UFE
+  // IXE (0x1f00, armed from MXCSR while in the JIT) and IDE (0x8000). HB_FEX_LAZY_AFP=1 leaves NEP set.
   mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH
-  msr fpcr, x17
+  adrp x16, HbExitFpcrClearMask
+  ldr x16, [x16, :lo12:HbExitFpcrClearMask]
+  bic x16, x17, x16
+  eor x17, x17, x16 // writing FPCR is slow on Apple cores, skip it when nothing changes
+  cbz x17, 1f
+  msr fpcr, x16
+1:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
@@ -89,6 +96,7 @@ ret_sp_aligned:
   br x17
 
 ret_sp_misaligned:
+  add x4, x4, #0x8 // Entry thunk stack arguments start after the x86 return address.
   // In the case of the x64 caller leaving sp only 8-byte aligned, leave the return address on the stack to keep 16-byte
   // alignment and have the callee return to an x86 ret instruction. FEX can then return to the actual caller keeping
   // the misaligned RSP.

@@ -3161,8 +3161,9 @@ void OpDispatchBuilder::SaveSSEState(Ref MemBase) {
 }
 
 void OpDispatchBuilder::SaveMXCSRState(Ref MemBase) {
-  // Store MXCSR and the mask for all bits.
-  _StoreMemPairGPR(OpSize::i32Bit, GetMXCSR(), Constant(0xFFC0), MemBase, 24);
+  // Store MXCSR and MXCSR_MASK, the bits LDMXCSR accepts: 0xFFFF on a processor with DAZ (Intel SDM 11.6.6), the
+  // six status flags included
+  _StoreMemPairGPR(OpSize::i32Bit, GetMXCSR(), Constant(0xFFFF), MemBase, 24);
 }
 
 void OpDispatchBuilder::SaveAVXState(Ref MemBase) {
@@ -3178,10 +3179,10 @@ void OpDispatchBuilder::SaveAVXState(Ref MemBase) {
 
 Ref OpDispatchBuilder::GetMXCSR() {
   Ref MXCSR = _LoadContextGPR(OpSize::i32Bit, offsetof(FEXCore::Core::CPUState, mxcsr));
-  // Mask out unsupported bits
-  // Keeps FZ, RC, exception masks, and DAZ
+  // The context keeps FZ, RC, the exception masks and DAZ. The six status flags are the host FPSR cumulative bits
+  // (set by the host instructions as they execute, loaded by LDMXCSR), like MXCSR on ARM64EC Windows.
   MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0));
-  return MXCSR;
+  return _Or(OpSize::i32Bit, MXCSR, _GetFPExceptionFlags());
 }
 
 void OpDispatchBuilder::FXRStoreOp(OpcodeArgs) {
@@ -3312,11 +3313,9 @@ void OpDispatchBuilder::RestoreSSEState(Ref MemBase) {
 }
 
 void OpDispatchBuilder::RestoreMXCSRState(Ref MXCSR) {
-  // Mask out unsupported bits
-  MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0));
-
-  _StoreContextGPR(OpSize::i32Bit, MXCSR, offsetof(FEXCore::Core::CPUState, mxcsr));
-  // We only support the rounding mode and FTZ bit being set
+  MXCSR = _And(OpSize::i32Bit, MXCSR, Constant(0xFFFF));
+  // The context keeps the control bits; the status flags and the exception masks go to FPSR/FPCR in SetRoundingMode
+  _StoreContextGPR(OpSize::i32Bit, _And(OpSize::i32Bit, MXCSR, Constant(0xFFC0)), offsetof(FEXCore::Core::CPUState, mxcsr));
   Ref RoundingMode = _Bfe(OpSize::i32Bit, 3, 13, MXCSR);
   _SetRoundingMode(RoundingMode, true, MXCSR);
 }
@@ -3411,12 +3410,12 @@ void OpDispatchBuilder::VPALIGNROp(OpcodeArgs) {
   StoreResultFPR(Op, Result);
 }
 
-void OpDispatchBuilder::UCOMISxOp(OpcodeArgs, IR::OpSize ElementSize) {
+void OpDispatchBuilder::UCOMISxOp(OpcodeArgs, IR::OpSize ElementSize, bool Signalling) {
   const auto SrcSize = Op->Src[0].IsGPR() ? OpSize::i128Bit : ElementSize;
   Ref Src1 = LoadSourceFPR_WithOpSize(Op, Op->Dest, OpSize::i128Bit, Op->Flags);
   Ref Src2 = LoadSourceFPR_WithOpSize(Op, Op->Src[0], SrcSize, Op->Flags);
 
-  Comiss(ElementSize, Src1, Src2);
+  Comiss(ElementSize, Src1, Src2, Signalling);
 }
 
 void OpDispatchBuilder::LDMXCSR(OpcodeArgs) {

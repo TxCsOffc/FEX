@@ -11,6 +11,7 @@ $end_info$
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/DebugRegisters.h>
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -78,6 +79,7 @@ extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
 
 void* X64ReturnInstr; // See Module.S
+uint64_t HbExitFpcrClearMask = 0x9f06; // FPCR bits ExitFunctionEC clears, see Module.S
 uintptr_t NtDllBase;
 
 // Exports on ARM64EC point to x64 fast forward sequences to allow for redirecting to the JIT if functions are hotpatched. This LUT is from their addresses to the relative addresses of the native code exports.
@@ -140,6 +142,9 @@ struct ThreadCPUArea {
 struct FrontendThreadData {
   FEX::Windows::ScopedHandle ThreadHandle;
   bool InLockedRWXRead {};
+  // Highball HB_FEX_VM_FASTPATH: per nesting depth of memory notifications, whether the call skipped ThreadCreationMutex
+  uint32_t HbVMDepth {};
+  uint64_t HbVMSkipBits {};
   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
     : ThreadHandle {std::move(ThreadHandle)} {}
 };
@@ -158,6 +163,94 @@ std::recursive_mutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
+// Highball (2026-10-19): the per-thread waits for ThreadCreationMutex in the memory notifications (FEX_PROFILESTATS=1)
+FEXCore::SHMStats::ThreadStats* HbStats(FEXCore::Core::InternalThreadState* Thread) {
+  return Thread ? Thread->ThreadStats : nullptr;
+}
+void HbLockForMemoryCall(FEXCore::Core::InternalThreadState* Thread);
+FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread);
+// Before a memory call: takes ThreadCreationMutex unless the call may skip it, and remembers which at this depth
+void HbBeforeMemoryCall(FEXCore::Core::InternalThreadState* Thread, bool CanSkip) {
+  auto* FD = GetFrontendThreadData(Thread);
+  const uint32_t Depth = FD->HbVMDepth++;
+  const bool Skip = CanSkip && Depth < 64;
+  if (Depth < 64) {
+    FD->HbVMSkipBits = Skip ? (FD->HbVMSkipBits | (1ULL << Depth)) : (FD->HbVMSkipBits & ~(1ULL << Depth));
+  }
+  if (!Skip) {
+    HbLockForMemoryCall(Thread);
+  }
+}
+// After it: whether the call skipped the mutex (then it is not held)
+bool HbAfterMemoryCallSkipped(FEXCore::Core::InternalThreadState* Thread) {
+  auto* FD = GetFrontendThreadData(Thread);
+  if (FD->HbVMDepth == 0) {
+    return false;
+  }
+  const uint32_t Depth = --FD->HbVMDepth;
+  return Depth < 64 && ((FD->HbVMSkipBits >> Depth) & 1);
+}
+
+void HbLockForMemoryCall(FEXCore::Core::InternalThreadState* Thread) {
+  auto* S = HbStats(Thread);
+  const uint64_t Begin = S ? FEXCore::SHMStats::GetCycleCounter() : 0;
+  ThreadCreationMutex.lock();
+  if (S) {
+    const uint64_t Now = FEXCore::SHMStats::GetCycleCounter();
+    S->AccumulatedTCMWaitTime += Now - Begin;
+    S->AccumulatedVMNotifyCount++;
+    S->HbVMHoldBegin = Now;
+  }
+}
+void HbUnlockAfterMemoryCall(FEXCore::Core::InternalThreadState* Thread) {
+  auto* S = HbStats(Thread);
+  if (S && S->HbVMHoldBegin) {
+    S->AccumulatedVMHoldTime += FEXCore::SHMStats::GetCycleCounter() - S->HbVMHoldBegin;
+    S->HbVMHoldBegin = 0;
+  }
+  ThreadCreationMutex.unlock();
+}
+std::atomic<int> HbVMFastPathState {-1};
+bool HbVMFastPath() {
+  int State = HbVMFastPathState.load(std::memory_order_relaxed);
+  if (State < 0) {
+    const char* Env = getenv("HB_FEX_VM_FASTPATH");
+    State = Env && Env[0] == '1';
+    HbVMFastPathState.store(State, std::memory_order_relaxed);
+  }
+  return State != 0;
+}
+
+// The extent of the allocation a MEM_RELEASE at Address frees (0 when it cannot tell: the old path then runs)
+uint64_t HbAllocationExtent(void* Address) {
+  const auto Base = reinterpret_cast<uint64_t>(Address);
+  uint64_t Cur = Base;
+  for (int i = 0; i < 16; i++) {
+    MEMORY_BASIC_INFORMATION Info;
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(Cur), &Info, sizeof(Info))) {
+      return 0;
+    }
+    if (Info.State == MEM_FREE || reinterpret_cast<uint64_t>(Info.AllocationBase) != Base) {
+      return Cur - Base;
+    }
+    Cur = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+  }
+  return 0;
+}
+
+struct HbTrackerTimer {
+  FEXCore::SHMStats::ThreadStats* S;
+  uint64_t Begin;
+  explicit HbTrackerTimer(FEXCore::Core::InternalThreadState* Thread)
+    : S {HbStats(Thread)}
+    , Begin {S ? FEXCore::SHMStats::GetCycleCounter() : 0} {}
+  ~HbTrackerTimer() {
+    if (S) {
+      S->AccumulatedVMTrackerTime += FEXCore::SHMStats::GetCycleCounter() - Begin;
+    }
+  }
+};
+
 std::pair<NTSTATUS, ThreadCPUArea> GetThreadCPUArea(HANDLE Thread) {
   THREAD_BASIC_INFORMATION Info;
   const NTSTATUS Err = NtQueryInformationThread(Thread, ThreadBasicInformation, &Info, sizeof(Info), nullptr);
@@ -171,6 +264,22 @@ ThreadCPUArea GetCPUArea() {
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
 }
+
+class ScopedCallbackDisable {
+private:
+  bool Prev;
+
+public:
+  ScopedCallbackDisable() {
+    const auto CPUArea = GetCPUArea();
+    Prev = CPUArea.Area->InSyscallCallback;
+    CPUArea.Area->InSyscallCallback = true;
+  }
+
+  ~ScopedCallbackDisable() {
+    GetCPUArea().Area->InSyscallCallback = Prev;
+  }
+};
 
 bool IsEmulatorStackAddress(const ThreadCPUArea CPUArea, uint64_t Address) {
   return Address <= CPUArea.EmulatorStackBase() && Address >= CPUArea.EmulatorStackLimit();
@@ -212,7 +321,7 @@ void WriteModuleRVA(HMODULE Module, LONG RVA, T Data) {
   ULONG Prot;
   NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, PAGE_READWRITE, &Prot);
   *reinterpret_cast<T*>(Address) = Data;
-  NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, Prot, nullptr);
+  NtProtectVirtualMemoryNative(NtCurrentProcess(), &ProtAddress, &ProtSize, Prot, &Prot);
 }
 
 void PatchCallChecker() {
@@ -383,8 +492,56 @@ static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT&
   return Result.has_value();
 }
 
+// x64 state with no place in the ARM64EC register mapping travels in registers ARM64EC code never uses; the layout is
+// shared with Wine's dlls/ntdll/unwind.h (Highball's patch):
+//   X13 = FCW | FSW << 16 | abridged FTW << 32 | FOP << 40, X14 = MXCSR | EFlags << 32, X28 = Marker | flags,
+//   V16-V31 = YMM upper halves.
+// An x64 context Wine builds from such a native context carries Tag in FltSave's software-available bytes: its EFlags,
+// x87 and MXCSR fields are then the thread's state and are loaded as they are.
+namespace X64StateExtension {
+constexpr uint64_t Marker = 0x4842583600000000ULL;
+constexpr uint64_t FlagX87 = 0x1;
+constexpr uint64_t FlagYMM = 0x2;
+constexpr uint64_t Tag = 0x6574617473343678ULL; // "x64state"
+constexpr size_t TagOffset = offsetof(XSAVE_FORMAT, Reserved4) + 88;
+
+static bool HasTag(const CONTEXT& Context) {
+  uint64_t Value;
+  memcpy(&Value, reinterpret_cast<const uint8_t*>(&Context.FltSave) + TagOffset, sizeof(Value));
+  return Value == Tag;
+}
+
+} // namespace X64StateExtension
+
+// The x86 debug registers travel in the ARM64 context's breakpoint registers, which nothing else uses on this side:
+// Bvr[0-3] DR0-DR3, Bvr[4] DR6, Bvr[5] DR7, Bcr[7] a tag. ntdll's conversion (dlls/ntdll/unwind.h) maps them to the
+// x64 context's Dr fields under CONTEXT_DEBUG_REGISTERS and back. They read as Windows reports them
+// (DebugRegistersForContext): DR6 with the bits of a hit being delivered, all 0 while DR7 enables nothing.
+namespace X64DebugRegisters {
+constexpr uint32_t Tag = 0x52443436; // "64DR"
+
+static void Pack(ARM64_NT_CONTEXT& Context, const FEXCore::Core::CPUState& State) {
+  const auto Regs = FEXCore::X86State::DebugRegistersForContext(State.dr, State.dr6, State.dr7);
+  Context.ContextFlags |= CONTEXT_ARM64_DEBUG_REGISTERS;
+  for (uint32_t i = 0; i < 4; ++i) {
+    Context.Bvr[i] = Regs.DR[i];
+  }
+  Context.Bvr[4] = Regs.DR6;
+  Context.Bvr[5] = Regs.DR7;
+  Context.Bcr[7] = Tag;
+}
+} // namespace X64DebugRegisters
+
 static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, CONTEXT& Context) {
   auto& State = Thread->CurrentFrame->State;
+  const bool Extended = X64StateExtension::HasTag(Context);
+
+  if ((Context.ContextFlags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS) {
+    // DR6 is not taken from a context, as on Windows. Recompiling for new breakpoints allocates code memory, which
+    // must not come back into the emulator through ntdll's memory notifications while it holds its code cache locks.
+    ScopedCallbackDisable Guard;
+    CTX->SetDebugRegisters(Thread, &Context.Dr0, Context.Dr7);
+  }
 
   if ((Context.ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
     // General register state
@@ -410,6 +567,9 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
     State.gregs[FEXCore::X86State::REG_RSP] = Context.Rsp;
     State.gregs[FEXCore::X86State::REG_RBP] = Context.Rbp;
     CTX->SetFlagsFromCompactedEFLAGS(Thread, Context.EFlags);
+    // RF lets the instruction the thread resumes at run once without taking its instruction breakpoint
+    State.resume_flag_rip = State.flags[FEXCore::X86State::RFLAG_RF_LOC] ? State.rip : ~0ULL;
+    State.flags[FEXCore::X86State::RFLAG_RF_LOC] = 0;
   }
 
   if ((Context.ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
@@ -442,16 +602,29 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
     } else {
       CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(Context.FltSave.XmmRegisters), nullptr);
     }
-    memcpy(State.mm, Context.FltSave.FloatRegisters, sizeof(State.mm));
+    // The MXCSR control bits (masks, rounding, FZ, DAZ) follow the context: an exception handler may change the masks
+    // before continuing. The status flags are in FPSR, which ntdll restores from the same MxCsr.
+    State.mxcsr = Context.MxCsr & 0xFFC0;
 
-    State.FCW = Context.FltSave.ControlWord;
-    State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = Context.FltSave.StatusWord & 1;
-    State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (Context.FltSave.StatusWord >> 8) & 1;
-    State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (Context.FltSave.StatusWord >> 9) & 1;
-    State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (Context.FltSave.StatusWord >> 10) & 1;
-    State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (Context.FltSave.StatusWord >> 14) & 1;
-    State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (Context.FltSave.StatusWord >> 11) & 0b111;
-    State.AbridgedFTW = Context.FltSave.TagWord;
+    if (Extended) {
+      // The x87 environment and the registers in stack order (FloatRegisters[i] is ST(i), mm[] is physical)
+      State.FCW = Context.FltSave.ControlWord;
+      FEX::Windows::SetX87StatusWord(State, Context.FltSave.StatusWord);
+      State.AbridgedFTW = Context.FltSave.TagWord;
+      const uint32_t Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+      for (uint32_t i = 0; i < 8; ++i) {
+        memcpy(State.mm[(Top + i) & 7], &Context.FltSave.FloatRegisters[i], sizeof(State.mm[0]));
+      }
+    } else if (Context.FltSave.ControlWord != 0) {
+      // A Wine without the extension builds these x64 contexts from ARM64 ones that carry no x87 control, status or
+      // tag state: FltSave arrives zeroed on every system call return and exception continue, so the JIT's x87 state
+      // (registers included, which that context holds in an unknown rotation) is kept then. A control word of 0 never
+      // occurs in practice (Windows initialises 0x27f); a context from NtSetContextThread or an FXSAVE image has one.
+      memcpy(State.mm, Context.FltSave.FloatRegisters, sizeof(State.mm));
+      State.FCW = Context.FltSave.ControlWord;
+      FEX::Windows::SetX87StatusWord(State, Context.FltSave.StatusWord);
+      State.AbridgedFTW = Context.FltSave.TagWord;
+    }
   }
 
   // TODO: These are super incorrect for debug registers.
@@ -527,6 +700,9 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
     State.gregs[i] = Context.X[Config.SRAGPRMapping[i]];
   }
 
+  // A REP MOVS/STOS stopped inside its copy loop continues from the iteration it reached, as on x86
+  CTX->RestoreStringOpProgressFromHostPC(Thread, Context.Pc, Context.X);
+
   // Spill all SRA FPRs
   for (size_t i = 0; i < Config.SRAFPRCount; i++) {
     memcpy(State.xmm.sse.data[i], &Context.V[Config.SRAFPRMapping[i]], sizeof(__uint128_t));
@@ -576,28 +752,39 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
 
   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(&ECContext.V[0]), reinterpret_cast<__uint128_t*>(&ECContext.V[16]));
 
-  ECContext.Lr = State.mm[0][0];
-  ECContext.X6 = State.mm[1][0];
-  ECContext.X7 = State.mm[2][0];
-  ECContext.X9 = State.mm[3][0];
-  ECContext.X16 = (State.mm[3][1] & 0xffff) << 48 | (State.mm[2][1] & 0xffff) << 32 | (State.mm[1][1] & 0xffff) << 16 | (State.mm[0][1] & 0xffff);
-  ECContext.X10 = State.mm[4][0];
-  ECContext.X11 = State.mm[5][0];
-  ECContext.X12 = State.mm[6][0];
-  ECContext.X15 = State.mm[7][0];
-  ECContext.X17 = (State.mm[7][1] & 0xffff) << 48 | (State.mm[6][1] & 0xffff) << 32 | (State.mm[5][1] & 0xffff) << 16 | (State.mm[4][1] & 0xffff);
+  // The x87 registers in the ST(i) slots of the x64 context (FloatRegisters[i] is ST(i)); mm[] is in physical order.
+  const uint32_t Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] & 7;
+  const auto ST = [&](uint32_t i) -> const uint64_t* {
+    return State.mm[(Top + i) & 7];
+  };
+  ECContext.Lr = ST(0)[0];
+  ECContext.X6 = ST(1)[0];
+  ECContext.X7 = ST(2)[0];
+  ECContext.X9 = ST(3)[0];
+  ECContext.X16 = (ST(3)[1] & 0xffff) << 48 | (ST(2)[1] & 0xffff) << 32 | (ST(1)[1] & 0xffff) << 16 | (ST(0)[1] & 0xffff);
+  ECContext.X10 = ST(4)[0];
+  ECContext.X11 = ST(5)[0];
+  ECContext.X12 = ST(6)[0];
+  ECContext.X15 = ST(7)[0];
+  ECContext.X17 = (ST(7)[1] & 0xffff) << 48 | (ST(6)[1] & 0xffff) << 32 | (ST(5)[1] & 0xffff) << 16 | (ST(4)[1] & 0xffff);
 
-  // Zero all disallowed registers
-  ECContext.X13 = 0;
-  ECContext.X14 = 0;
+  // Zero the disallowed registers that carry nothing
   ECContext.X18 = 0;
   ECContext.X23 = 0;
   ECContext.X24 = 0;
-  ECContext.X28 = 0;
 
-  // NZCV+SS will be converted into EFlags by ntdll, the rest are lost during exception handling.
-  // See HandleGuestException
   uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+
+  // The rest of the x64 state (see X64StateExtension): x87 environment, the guest's MXCSR with its flags (FPSR holds
+  // them while the JIT runs), all of EFlags. NZCV+SS below stay authoritative for the flags they map.
+  const uint32_t MXCSR = (State.mxcsr & 0xFFC0) | FEX::Windows::MXCSRFlagsFromFPSR(FPSR);
+  ECContext.X13 = State.FCW | static_cast<uint64_t>(FEX::Windows::X87StatusWord(State)) << 16 | static_cast<uint64_t>(State.AbridgedFTW) << 32;
+  ECContext.X14 = MXCSR | static_cast<uint64_t>(EFlags) << 32;
+  ECContext.X28 = X64StateExtension::Marker | X64StateExtension::FlagX87;
+  if (ECContext.ContextFlags & CONTEXT_ARM64_FEX_YMMSTATE & ~CONTEXT_ARM64) {
+    ECContext.X28 |= X64StateExtension::FlagYMM;
+  }
+
   ECContext.Cpsr = 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)) ? (1U << 21) : 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC)) ? (1U << 28) : 0;
@@ -605,19 +792,18 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC)) ? (1U << 30) : 0;
   ECContext.Cpsr |= (EFlags & (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC)) ? (1U << 31) : 0;
 
-  ECContext.Fpcr = FPCR;
+  // The FPCR as the guest sees it: the trap enables always follow the MXCSR masks (the JIT exits clear them before
+  // host code runs), DAZ is reported in bit 19 where ntdll's fpcsr_to_mxcsr reads it, NEP/AH/FIZ are JIT-internal.
+  const uint32_t Unmasked = ~State.mxcsr;
+  uint32_t GuestFPCR = FPCR & ~(0x9f00u | (1u << 19) | 0x7u);
+  GuestFPCR |= ((Unmasked >> 7) & 1) << 8;    // IM -> IOE
+  GuestFPCR |= ((Unmasked >> 8) & 1) << 15;   // DM -> IDE
+  GuestFPCR |= ((Unmasked >> 9) & 0xf) << 9;  // ZM OM UM PM -> DZE OFE UFE IXE
+  GuestFPCR |= ((State.mxcsr >> 6) & 1) << 19; // DAZ
+  ECContext.Fpcr = GuestFPCR;
   ECContext.Fpsr = FPSR;
 
-  // TODO: These are super incorrect for debug registers.
-  if constexpr (false) {
-    // Debug registers
-    ECContext.Bvr[0] = State.Dr[0];
-    ECContext.Bvr[1] = State.Dr[1];
-    ECContext.Bvr[2] = State.Dr[2];
-    ECContext.Bvr[3] = State.Dr[3];
-    ECContext.Bcr[0] = State.Dr6;
-    ECContext.Bcr[1] = State.Dr7;
-  }
+  X64DebugRegisters::Pack(ECContext, State);
 
   return ECContext;
 }
@@ -625,15 +811,35 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
 static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& GuestContext) {
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
 
-  // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
-  // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
-  // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
+  // A debug trap reported its DR6 bits in that context and the thread's DR6 reads 0 from here on, as on Windows. A
+  // data breakpoint matched by an instruction that then faulted is not reported: the instruction restarts.
+  Thread->CurrentFrame->State.dr6 = 0;
+  Thread->CurrentFrame->DebugWatchHit = 0;
+
+  // x64 Windows runs exception handlers with TF and DF clear (a handler's string instructions go forwards) and
+  // restores the interrupted flags from the context, which carries all of them (X64StateExtension).
   uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
-  EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+  EFlags &= ~((1 << FEXCore::X86State::RFLAG_TF_RAW_LOC) | (1 << FEXCore::X86State::RFLAG_DF_RAW_LOC));
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 
   BOOL FirstChance = TRUE;
-  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
+  const bool HostFault = !Fault.FaultToTopAndGeneratedException;
+  const bool IntoTrap = !HostFault && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_OF;
+  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance,
+                                                                  FEX::Windows::X87PendingExceptions(Thread->CurrentFrame->State));
+  if (FEX::Windows::ReportsResumeFlag(GuestRec.ExceptionCode, IntoTrap)) {
+    // The EFLAGS image of a fault has RF set (X14 holds EFLAGS in its upper half, X64StateExtension)
+    GuestContext.X14 |= static_cast<uint64_t>(1U << FEXCore::X86State::RFLAG_RF_LOC) << 32;
+  }
+  if (const uint32_t Flags = HostFault ? FEX::Windows::MXCSRFlagsForFloatException(GuestRec.ExceptionCode) : 0) {
+    // An unmasked SSE exception trapped on the host (the FPCR trap enables follow the guest's MXCSR masks in JIT
+    // code). Windows x64 reports #XM with the MXCSR, status flag included, in ExceptionInformation[1]; the flag
+    // stays set in FPSR for STMXCSR after the handler continues.
+    GuestContext.Fpsr |= FEX::Windows::FPSRBitsFromMXCSRFlags(Flags);
+    GuestRec.NumberParameters = 2;
+    GuestRec.ExceptionInformation[0] = 0;
+    GuestRec.ExceptionInformation[1] = (Thread->CurrentFrame->State.mxcsr & 0xFFC0) | FEX::Windows::MXCSRFlagsFromFPSR(GuestContext.Fpsr);
+  }
   if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
     GuestContext.Cpsr &= ~(1 << 21); // PSTATE.SS
   } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
@@ -665,7 +871,7 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
   __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
 
   auto Context = StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
-  EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Thread->CurrentFrame->SynchronousFaultData);
+  EXCEPTION_RECORD Record {}; // HandleGuestException fills it from SynchronousFaultData
 
   RaiseException(Thread, Record, Context);
   ERROR_AND_DIE_FMT("This should always noreturn");
@@ -676,13 +882,15 @@ public:
   ECSyscallHandler() = default;
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
+    // The guest's MXCSR status flags are the FPSR cumulative bits: read them before any C++ code can add its own
+    uint64_t FPCR, FPSR;
+    __asm volatile("mrs %[fpcr], fpcr" : [fpcr] "=r"(FPCR));
+    __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
+
     ProcessPendingCrossProcessEmulatorWork();
 
     // Manually raise an exeption with the current JIT state packed into a native context, ntdll handles this and
     // reenters the JIT (see dlls/ntdll/signal_arm64ec.c in wine).
-    uint64_t FPCR, FPSR;
-    __asm volatile("mrs %[fpcr], fpcr" : [fpcr] "=r"(FPCR));
-    __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
 
     auto* Thread = GetCPUArea().ThreadState();
     KiUserExceptionDispatcherStackLayout DispatchArgs {
@@ -701,7 +909,15 @@ public:
     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
   }
 
+  bool HbRemoveGuestBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) override {
+    ScopedCallbackDisable Guard;
+    return InvalidationTracker->RemoveBlockEntries(Thread, Entry, Block);
+  }
+
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    // Removing cached translations can free FEX's own metadata. Do not reenter
+    // the invalidation tracker through ntdll while its code-cache lock is held.
+    ScopedCallbackDisable Guard;
     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
   }
 
@@ -732,9 +948,18 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
                                                (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC) |
                                                (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)};
 
-  uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
-  Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+  // A context that carries the extension has all of them (an exception handler or SetThreadContext may have changed them).
+  if (!Exception::X64StateExtension::HasTag(*Context)) {
+    uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
+    Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
+  }
   Exception::LoadStateFromECContext(Thread, *Context);
+}
+
+// Highball (v21): the calling thread writes (true) or executes (false) the emulator's MAP_JIT code buffers
+static void HbJitWriteToggle(bool Enable) {
+  ULONG Value = Enable ? 1 : 0;
+  NtSetInformationThread(GetCurrentThread(), static_cast<THREADINFOCLASS>(0x7fe), &Value, sizeof(Value));
 }
 
 NTSTATUS ProcessInit() {
@@ -743,6 +968,19 @@ NTSTATUS ProcessInit() {
   }
 
   FEX::Windows::InitCRTProcess();
+  // After the CRT: the environment is not readable before it
+  if (const char* Setting = std::getenv("HB_FEX_MAPJIT"); Setting && Setting[0] == '1') {
+    FEXCore::Context::HbJitWriteFn = HbJitWriteToggle;
+  }
+  // Highball HB_FEX_LAZY_AFP=1: the JIT uses FPCR.NEP but not FPCR.AH (x86 MIN/MAX and RCP/RSQRT are emulated as on
+  // hosts without AFP), and NEP stays set while native code and FEX's helpers run, so calls between x64 and ARM64EC
+  // code stop writing FPCR, which serializes the core on Apple chips. NEP only changes the upper lanes of scalar
+  // SIMD&FP results, which compiled code does not read: Wine's CRT math gave bit-identical results over 10,610 calls
+  // with it set (AH, set the same way, changed signs and results). Off unless set.
+  if (const char* Setting = std::getenv("HB_FEX_LAZY_AFP"); Setting && Setting[0] == '1') {
+    HbExitFpcrClearMask = 0x9f02; // AH (never set in this mode) and the trap enables; NEP stays
+    FEXCore::Context::HbLazyAFP = true;
+  }
   FEX::Windows::SetupThreadHandlers();
   const auto ExecutablePath = FEX::Windows::GetExecutableFilePath();
   AppConfigName = FEX::Windows::BaseName(ExecutablePath);
@@ -767,6 +1005,20 @@ NTSTATUS ProcessInit() {
 
   FEX::Windows::Allocator::SetupHooks(NtDll);
   FEX::Windows::UnixLib::Init(NtDll);
+  // Highball HB_FEX_HOST_ZERO=1: FEX's own memory cleared by the unix library (see FEXCore::Allocator::HbZeroPagesHook)
+  if (const char* HostZero = getenv("HB_FEX_HOST_ZERO"); HostZero && HostZero[0] == '1' && FEX::Windows::UnixLib::Available()) {
+    FEXCore::Allocator::HbZeroPagesHook = [](void* Ptr, size_t Size, uint32_t WinProt) -> bool {
+      uint32_t HostProt;
+      if (WinProt == PAGE_READWRITE) {
+        HostProt = 3; // PROT_READ | PROT_WRITE
+      } else if (WinProt == PAGE_READONLY) {
+        HostProt = 1; // PROT_READ
+      } else {
+        return false;
+      }
+      return FEX::Windows::UnixLib::ZeroPages(Ptr, Size, HostProt);
+    };
+  }
   if (FEX::Windows::UnixLib::Available()) {
     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
   }
@@ -783,6 +1035,7 @@ NTSTATUS ProcessInit() {
   CTX->InitCore();
   Exception::HandlerConfig.emplace(*CTX);
   InvalidationTracker.emplace(*CTX, Threads);
+  InvalidationTracker->HbThreadsMutex = &ThreadCreationMutex;
   ImageTracker.emplace(*CTX, false);
 
   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
@@ -869,27 +1122,23 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
   }
 }
 
-class ScopedCallbackDisable {
-private:
-  bool Prev;
-
-public:
-  ScopedCallbackDisable() {
-    const auto CPUArea = GetCPUArea();
-    Prev = CPUArea.Area->InSyscallCallback;
-    CPUArea.Area->InSyscallCallback = true;
-  }
-
-  ~ScopedCallbackDisable() {
-    GetCPUArea().Area->InSyscallCallback = Prev;
-  }
-};
-
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
   LogMan::Msg::DFmt("Exception: Code: {:X} Address: {:X}", Exception->ExceptionCode, reinterpret_cast<uintptr_t>(Exception->ExceptionAddress));
+  // v18 (diagnosis): jsame = exceptions seen here, jdiff = illegal instructions, rmiss = access violations, oncode = the
+  // last code (absolute); reinst below = rethrown as guest exceptions
+  if (Thread->ThreadStats) {
+    auto* S = Thread->ThreadStats;
+    S->AccumulatedSMCJitSame++;
+    if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+      S->AccumulatedSMCJitDiff++;
+    } else if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+      S->AccumulatedSMCRetiredMisses++;
+    }
+    S->AccumulatedSMCStoresOnCode = Exception->ExceptionCode;
+  }
 
   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&ExitFunctionSuspendPoint)) {
     // A suspend interrupt can occur in ExitFunctionEC before InSimulation is unset and set SuspendDoorbell. If this
@@ -912,7 +1161,42 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       return true;
     }
 
+    const uint64_t HbAVBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
     std::scoped_lock Lock(ThreadCreationMutex);
+    if (Thread->ThreadStats) {
+      Thread->ThreadStats->AccumulatedAVTCMWaitTime += FEXCore::SHMStats::GetCycleCounter() - HbAVBegin;
+    }
+    // Highball smc-precise: a JIT store into the data of a page that holds translated code is written for the guest with
+    // the page kept protected and its blocks kept compiled; anything else (code bytes changed, other instructions, bursts)
+    // takes the page invalidation below.
+    if (InvalidationTracker && Exception->ExceptionInformation[0] == 1 && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) &&
+        InvalidationTracker->TryReplayCodePageStore(Thread, reinterpret_cast<const uint64_t*>(NativeContext->X), NativeContext->Sp,
+                                                    NativeContext->Pc, reinterpret_cast<const __uint128_t*>(NativeContext->V), FaultAddress)) {
+      return true;
+    }
+    // Highball (2026-10-19, measurement): what the write that is about to invalidate a page writes
+    if (InvalidationTracker && Thread->ThreadStats && Exception->ExceptionInformation[0] == 1) {
+      const bool FromJit = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
+      const int Class = InvalidationTracker->ClassifyCodePageStore(reinterpret_cast<const uint64_t*>(NativeContext->X), NativeContext->Sp,
+                                                                  NativeContext->Pc, reinterpret_cast<const __uint128_t*>(NativeContext->V),
+                                                                  FaultAddress);
+      auto* S = Thread->ThreadStats;
+      if (Class >= 0) {
+        if (FromJit) {
+          (Class == 1 ? S->AccumulatedSMCJitSame : S->AccumulatedSMCJitDiff)++;
+        } else {
+          (Class == 1 ? S->AccumulatedSMCNativeSame : Class == 2 ? S->AccumulatedSMCNativeDiff : S->AccumulatedSMCNativeUndec)++;
+          S->SMCLastNativePc = NativeContext->Pc;
+        }
+      }
+    }
+    // Highball HB_FEX_SMC_SKIP_SAME=1: a store of the bytes already there is stepped over, nothing invalidated
+    if (InvalidationTracker && Exception->ExceptionInformation[0] == 1 &&
+        InvalidationTracker->TrySkipUnchangedStore(reinterpret_cast<uint64_t*>(NativeContext->X), NativeContext->Sp, NativeContext->Pc,
+                                                   reinterpret_cast<const __uint128_t*>(NativeContext->V), FaultAddress)) {
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresUnchanged, 1);
+      return true;
+    }
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
       if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
@@ -944,6 +1228,18 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     NtTerminateProcess(NtCurrentProcess(), 0x42);
   }
 
+  if (!IsJIT && (NativeContext->Fpcr & 0x9f00) && FEX::Windows::MXCSRFlagsForFloatException(Exception->ExceptionCode) &&
+      RtlIsEcCode(NativeContext->Pc)) {
+    // A floating-point trap in native host code (not the guest exception re-raised below, which ntdll passes through
+    // here again with the guest RIP): the trap enables are armed from the guest's MXCSR masks for JIT code only, but
+    // a context restored by ntdll (NtContinue) carries them until the JIT is entered again. Record the flag as a masked
+    // exception would and continue with the traps off.
+    NativeContext->Fpsr |= FEX::Windows::FPSRBitsFromMXCSRFlags(FEX::Windows::MXCSRFlagsForFloatException(Exception->ExceptionCode));
+    NativeContext->Fpcr &= ~0x9f00u;
+    LogMan::Msg::DFmt("Neutralised a floating-point trap in host code at {:X}", NativeContext->Pc);
+    return true;
+  }
+
   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
     LogMan::Msg::DFmt("Passing through exception");
     return false;
@@ -953,14 +1249,46 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && *reinterpret_cast<uint32_t*>(NativeContext->Pc) == SuspendTrapMagic) {
     Exception::ReconstructThreadState(Thread, *NativeContext);
-    *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
-    LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);
-    CPUArea.Area->InSimulation = 0;
-    *CPUArea.Area->SuspendDoorbell = 0;
-    return true;
+    // The same check stops for a data breakpoint the previous instruction hit: #DB now, a trap with RIP at this
+    // instruction, which is raised as a guest exception below (the doorbell is answered at the next block start)
+    if (Thread->CurrentFrame->DebugWatchHit) {
+      Thread->CurrentFrame->DebugWatchHit = 0;
+      Exception->ExceptionCode = EXCEPTION_SINGLE_STEP;
+      Exception->ExceptionFlags = 0;
+      Exception->NumberParameters = 0;
+    } else {
+      *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
+      // The thread resumed here with RF from an instruction breakpoint and has not run the instruction yet: RF is still
+      // set, so the context ntdll continues with keeps it (X14 holds EFlags in its upper half, X64StateExtension)
+      const auto& State = Thread->CurrentFrame->State;
+      if (State.resume_flag_rip == State.rip) {
+        NativeContext->X14 |= static_cast<uint64_t>(1U << FEXCore::X86State::RFLAG_RF_LOC) << 32;
+      }
+      LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);
+      CPUArea.Area->InSimulation = 0;
+      *CPUArea.Area->SuspendDoorbell = 0;
+      return true;
+    }
+  }
+
+  // Guest divide errors (EmitDivideTraps): the JIT stopped at a brk before the DIV/IDIV wrote anything, so the
+  // reconstructed state is the one from before the instruction, as with a real #DE. Windows reports a zero divisor
+  // as STATUS_INTEGER_DIVIDE_BY_ZERO and a quotient that does not fit as STATUS_INTEGER_OVERFLOW.
+  static constexpr uint32_t DivideZeroTrapMagic {0xD4200000 | (FEXCore::X86State::DIVIDE_TRAP_ZERO << 5)};
+  static constexpr uint32_t DivideOverflowTrapMagic {0xD4200000 | (FEXCore::X86State::DIVIDE_TRAP_OVERFLOW << 5)};
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && IsJIT) {
+    const uint32_t Instr = *reinterpret_cast<uint32_t*>(NativeContext->Pc);
+    if (Instr == DivideZeroTrapMagic || Instr == DivideOverflowTrapMagic) {
+      Exception->ExceptionCode = Instr == DivideZeroTrapMagic ? EXCEPTION_INT_DIVIDE_BY_ZERO : EXCEPTION_INT_OVERFLOW;
+      Exception->ExceptionFlags = 0;
+      Exception->NumberParameters = 0;
+    }
   }
 
   if (IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)))) {
+    if (Thread->ThreadStats) {
+      Thread->ThreadStats->AccumulatedSMCBlocksReinstated++;
+    }
     Exception::RethrowGuestException(Thread, *Exception, *NativeContext);
     LogMan::Msg::DFmt("Rethrowing onto guest stack: {:X}", NativeContext->Sp);
     return true;
@@ -1075,7 +1403,17 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
   }
 
   if (!After) {
-    ThreadCreationMutex.lock();
+    const bool Fresh = !Address || (Type & MEM_RESERVE);
+    HbBeforeMemoryCall(GetCPUArea().ThreadState(),
+                       HbVMFastPath() && ((Type & (MEM_RESET | MEM_RESET_UNDO)) ||
+                                          InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address),
+                                                                                          static_cast<uint64_t>(Size), Prot, Fresh)));
+  } else if (HbAfterMemoryCallSkipped(GetCPUArea().ThreadState())) {
+    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO)) &&
+        !InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, false)) {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, GetCPUArea().ThreadState());
+    }
   } else {
     // MEM_RESET(_UNDO) ignores the passed permissions.
     // MEM_RESERVE doesn't actually allow anything to use the memory.
@@ -1086,9 +1424,10 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
     // (TYPE & MEM_RESERVE) = No need to track
     const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
     if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+      HbTrackerTimer Timer {GetCPUArea().ThreadState()};
+      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, GetCPUArea().ThreadState());
     }
-    ThreadCreationMutex.unlock();
+    HbUnlockAfterMemoryCall(GetCPUArea().ThreadState());
   }
 }
 
@@ -1098,12 +1437,24 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
   }
 
   if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
-    if (!Status) {
+    bool CanSkip = false;
+    if (HbVMFastPath()) {
+      const uint64_t Extent = Size ? static_cast<uint64_t>(Size) : HbAllocationExtent(Address);
+      CanSkip = Extent && InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address), Extent, PAGE_NOACCESS, false);
+    }
+    HbBeforeMemoryCall(GetCPUArea().ThreadState(), CanSkip);
+  } else if (HbAfterMemoryCallSkipped(GetCPUArea().ThreadState())) {
+    // An executable interval in the freed range now came from another thread's call in between: the old path
+    if (!Status && Size && !InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), PAGE_NOACCESS, false)) {
+      std::scoped_lock Lock(ThreadCreationMutex);
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }
-    ThreadCreationMutex.unlock();
+  } else {
+    if (!Status) {
+      HbTrackerTimer Timer {GetCPUArea().ThreadState()};
+      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+    }
+    HbUnlockAfterMemoryCall(GetCPUArea().ThreadState());
   }
 }
 
@@ -1113,12 +1464,20 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
   }
 
   if (!After) {
-    ThreadCreationMutex.lock();
+    HbBeforeMemoryCall(GetCPUArea().ThreadState(),
+                       HbVMFastPath() && InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address),
+                                                                                          static_cast<uint64_t>(Size), NewProt, false));
+  } else if (HbAfterMemoryCallSkipped(GetCPUArea().ThreadState())) {
+    if (!Status && !InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt, false)) {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt, GetCPUArea().ThreadState());
+    }
   } else {
     if (!Status) {
-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+      HbTrackerTimer Timer {GetCPUArea().ThreadState()};
+      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt, GetCPUArea().ThreadState());
     }
-    ThreadCreationMutex.unlock();
+    HbUnlockAfterMemoryCall(GetCPUArea().ThreadState());
   }
 }
 
@@ -1158,7 +1517,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateFlushedInterval(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
 }
 
 void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
@@ -1167,7 +1526,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateFlushedInterval(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
 }
 
 void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
@@ -1176,7 +1535,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateFlushedInterval(GetCPUArea().ThreadState(), reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
 }
 
 void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status) {
@@ -1228,13 +1587,25 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
 
   if (After && Status == STATUS_SUCCESS) {
     std::scoped_lock Lock(ThreadCreationMutex);
-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+    // Highball (diagnosis): pages a file read into memory invalidates, in the padding slot
+    if (auto* Stats = HbStats(ThreadState); Stats && Size) {
+      Stats->Padding += (static_cast<uint64_t>(Size) + (reinterpret_cast<uint64_t>(Address) & (FEXCore::Utils::FEX_PAGE_SIZE - 1)) +
+                         FEXCore::Utils::FEX_PAGE_SIZE - 1) / FEXCore::Utils::FEX_PAGE_SIZE;
+    }
+    if (FEX::Windows::InvalidationTracker::KeepInlineOnRead()) {
+      InvalidationTracker->InvalidateFlushedInterval(ThreadState, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+    } else {
+      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+    }
   }
 }
 
 NTSTATUS ThreadInit() {
   std::scoped_lock Lock(ThreadCreationMutex);
   FEX::Windows::InitCRTThread();
+  if (Exception::HandlerConfig) {
+    Exception::HandlerConfig->ThreadInit();
+  }
   const auto CPUArea = GetCPUArea();
 
   static constexpr size_t EmulatorStackSize = 0x40000;
@@ -1363,6 +1734,84 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
 
 BOOLEAN BTCpu64IsProcessorFeaturePresent(UINT Feature) {
   return CPUFeatures->IsFeaturePresent(Feature) ? TRUE : FALSE;
+}
+
+// Not part of the Windows emulator interface. The MXCSR control bits of the calling thread's x64 code (masks, RC, FZ,
+// DAZ), for ntdll's __os_arm64x_get_x64_information and __os_arm64x_set_x64_information, which the x64 CRT's
+// _controlfp uses. The exception masks live only here: the JIT arms the FPCR trap enables from them, and native code
+// runs with the trap enables off. The status flags are FPSR, and native code keeps RC, FZ and DAZ in FPCR as well,
+// which the JIT takes back when it is entered again.
+BOOL GetX64Mxcsr(UINT32* Mxcsr) {
+  auto* Thread = GetCPUArea().ThreadState();
+  if (!Thread) {
+    return FALSE;
+  }
+  *Mxcsr = Thread->CurrentFrame->State.mxcsr & 0xFFC0;
+  return TRUE;
+}
+
+BOOL SetX64Mxcsr(UINT32 Mxcsr) {
+  auto* Thread = GetCPUArea().ThreadState();
+  if (!Thread) {
+    return FALSE;
+  }
+  Thread->CurrentFrame->State.mxcsr = Mxcsr & 0xFFC0;
+  return TRUE;
+}
+
+// Not part of the Windows emulator interface. What x86-64 Windows keeps of the debug registers a context sets
+// (DebugRegistersAsKept): ntdll puts the debug registers of a context it hands on (SetThreadContext, NtContinue) in
+// this form, and this export tells it that the emulator implements them. Only the Dr fields are read and written.
+void KeepX64DebugRegisters(CONTEXT* Context) {
+  const uint64_t DR[4] = {Context->Dr0, Context->Dr1, Context->Dr2, Context->Dr3};
+  const auto Regs = FEXCore::X86State::DebugRegistersAsKept(DR, Context->Dr7);
+  Context->Dr0 = Regs.DR[0];
+  Context->Dr1 = Regs.DR[1];
+  Context->Dr2 = Regs.DR[2];
+  Context->Dr3 = Regs.DR[3];
+  Context->Dr6 = Regs.DR6;
+  Context->Dr7 = Regs.DR7;
+}
+
+// Not part of the Windows emulator interface. The protection a program set on the page at Address, given the one the
+// page has (Prot), for ntdll's NtProtectVirtualMemory (the old protection it returns) and NtQueryVirtualMemory: FEX
+// makes the program's read-write-execute pages that hold translated code read-execute, so that a write faults into its
+// SMC tracking, and a program must not see that step. A program that saved a page's protection, changed it and
+// restored what it saved got read-execute back from FEX and faulted on its own next write (smcprot.exe, 2026-10-18).
+ULONG GuestProtection(void* Address, ULONG Prot) {
+  if (!InvalidationTracker) {
+    return Prot;
+  }
+  return InvalidationTracker->GuestProtection(reinterpret_cast<uint64_t>(Address), Prot);
+}
+
+// Optional ntdll query hook: report guest protections and their next boundary.
+BOOL GuestProtectionRange(void* Address, ULONG* Prot, SIZE_T* Size) {
+  return !InvalidationTracker ||
+         InvalidationTracker->GuestProtectionRange(reinterpret_cast<uint64_t>(Address), *Prot, *Size);
+}
+
+// Not part of the Windows emulator interface. The calling thread's x87 state, for ntdll's RtlCaptureContext and setjmp,
+// which run as native code and cannot read it: x64 Windows captures the live control word and RtlRestoreContext and
+// longjmp load it back, so a made up one would reset the precision and rounding of every program that unwinds an
+// exception or longjmps. Fills the x87 part of an FXSAVE image (control, status and abridged tag word, the registers
+// in ST(i) order); MXCSR and the XMM registers are left to the caller. The JIT is not running on this thread here, so
+// the thread state holds the current values.
+void GetX87State(XMM_SAVE_AREA32* FltSave) {
+  auto* Thread = GetCPUArea().ThreadState();
+  if (!Thread) {
+    return;
+  }
+
+  const auto& State = Thread->CurrentFrame->State;
+  const unsigned Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] & 7;
+  FltSave->ControlWord = State.FCW;
+  FltSave->StatusWord = FEX::Windows::X87StatusWord(State);
+  FltSave->TagWord = State.AbridgedFTW;
+  for (unsigned i = 0; i < 8; ++i) {
+    memset(&FltSave->FloatRegisters[i], 0, sizeof(FltSave->FloatRegisters[i]));
+    memcpy(&FltSave->FloatRegisters[i], State.mm[(Top + i) & 7], 10);
+  }
 }
 
 void UpdateProcessorInformation(SYSTEM_CPU_INFORMATION* Info) {
