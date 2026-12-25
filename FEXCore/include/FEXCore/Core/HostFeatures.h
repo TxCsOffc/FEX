@@ -123,7 +123,9 @@ struct HostFeatures {
   uint32_t ErrataRNDRRSBroken          : 1 {}; // [37]
   // Flag if this is InstCountCI
   uint32_t IsInstCountCI : 1 {};  // [38]
-  uint32_t pad           : 25 {}; // [63:39]
+  // Highball: macOS keeps the CPU number in the low 12 bits of TPIDR_EL0
+  uint32_t SupportsCPUIndexInTPIDR : 1 {}; // [39]
+  uint32_t pad           : 24 {}; // [63:40]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};

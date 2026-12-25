@@ -98,6 +98,12 @@ static bool IsWaitingX87Instruction(const FEXCore::X86Tables::X86InstInfo* Info)
   return true;
 }
 
+#ifdef _WIN32
+namespace FEXCore::CPU {
+bool SeedHostRNG();
+}
+#endif
+
 namespace FEXCore::Context {
 void (*HbJitWriteFn)(bool Enable) = nullptr;
 bool HbLazyAFP = false;
@@ -139,7 +145,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   uint64_t Probe {};
   HostRNGAvailable = FHU::Syscalls::getrandom(&Probe, sizeof(Probe), 0) == sizeof(Probe);
 #else
-  HostRNGAvailable = true;
+  HostRNGAvailable = FEXCore::CPU::SeedHostRNG();
 #endif
 
   DiskCache.Init(this);

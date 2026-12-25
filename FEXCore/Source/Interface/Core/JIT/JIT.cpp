@@ -41,6 +41,10 @@ $end_info$
 #include <unistd.h>
 #ifdef _WIN32
 #include <atomic>
+#include <bit>
+#include <windef.h>
+#include <winbase.h>
+#include <winternl.h>
 #else
 #include <FEXHeaderUtils/Syscalls.h>
 #endif
@@ -56,20 +60,42 @@ static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
 
 #else
 
-// Windows does not have an equivalent to getrandom() without dynamically linking
-// bcrypt et al. Since this fallback is just for compat it does not need to be
-// cryptographic, so instead we vendor SplitMix64 as a naive fallback.
-
-// Reference implementation by Sebastiano Vigna, public domain (CC0)
-// https://prng.di.unimi.it/splitmix64.c
-static std::atomic<uint64_t> RNGState {static_cast<uint64_t>(__builtin_readcyclecounter())};
+// Highball: ChaCha20 over a key drawn from the host's entropy when the context is created (SeedHostRNG): numbers fit for
+// key material without a system call from JIT code, a lock or thread-local storage. Each call takes its own block.
+static uint32_t RNGKey[8];
+static std::atomic<uint64_t> RNGCounter {};
 
 static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
-  const uint64_t State = RNGState.load(std::memory_order_relaxed) + 0x9E3779B97F4A7C15ULL;
-  RNGState.store(State, std::memory_order_relaxed);
-  uint64_t Value = (State ^ (State >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  Value = (Value ^ (Value >> 27)) * 0x94D049BB133111EBULL;
-  return Value ^ (Value >> 31);
+  const uint64_t Block = RNGCounter.fetch_add(1, std::memory_order_relaxed);
+  uint32_t S[16] = {0x61707865, 0x3320646e, 0x79622d32, 0x6b206574};
+  for (size_t i = 0; i < 8; ++i) {
+    S[4 + i] = RNGKey[i];
+  }
+  S[12] = static_cast<uint32_t>(Block);
+  S[13] = static_cast<uint32_t>(Block >> 32);
+  S[14] = S[15] = 0;
+  const uint32_t First[2] = {S[0], S[1]};
+  const auto Quarter = [&S](size_t a, size_t b, size_t c, size_t d) {
+    S[a] += S[b];
+    S[d] = std::rotl(S[d] ^ S[a], 16);
+    S[c] += S[d];
+    S[b] = std::rotl(S[b] ^ S[c], 12);
+    S[a] += S[b];
+    S[d] = std::rotl(S[d] ^ S[a], 8);
+    S[c] += S[d];
+    S[b] = std::rotl(S[b] ^ S[c], 7);
+  };
+  for (size_t i = 0; i < 10; ++i) {
+    Quarter(0, 4, 8, 12);
+    Quarter(1, 5, 9, 13);
+    Quarter(2, 6, 10, 14);
+    Quarter(3, 7, 11, 15);
+    Quarter(0, 5, 10, 15);
+    Quarter(1, 6, 11, 12);
+    Quarter(2, 7, 8, 13);
+    Quarter(3, 4, 9, 14);
+  }
+  return (static_cast<uint64_t>(S[1] + First[1]) << 32) | (S[0] + First[0]);
 }
 #endif
 
@@ -87,6 +113,22 @@ static void PrintVectorValue(uint64_t Value, uint64_t ValueUpper) {
 } // namespace
 
 namespace FEXCore::CPU {
+#ifdef _WIN32
+// Wine answers the interrupt statistics with bytes from the host's random device
+bool SeedHostRNG() {
+  uint32_t Data[1024] {};
+  ULONG Length {};
+  if (NtQuerySystemInformation(static_cast<SYSTEM_INFORMATION_CLASS>(23), Data, sizeof(Data), &Length) || Length < sizeof(RNGKey)) {
+    return false;
+  }
+  memcpy(RNGKey, Data, sizeof(RNGKey));
+  uint32_t Any {};
+  for (uint32_t Word : RNGKey) {
+    Any |= Word;
+  }
+  return Any != 0;
+}
+#endif
 
 void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
   FallbackInfo Info;

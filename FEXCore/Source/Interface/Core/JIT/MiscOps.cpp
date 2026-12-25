@@ -314,6 +314,11 @@ DEF_OP(ProcessorID) {
     mrs(GetReg(Node), ARMEmitter::SystemRegister::TPIDRRO_EL0);
     return;
   }
+  if (CTX->HostFeatures.SupportsCPUIndexInTPIDR) {
+    mrs(GetReg(Node), ARMEmitter::SystemRegister::TPIDR_EL0);
+    ubfx(ARMEmitter::Size::i64Bit, GetReg(Node), GetReg(Node), 0, 12);
+    return;
+  }
 #ifdef _WIN32
   else {
     // If on Windows and TPIDRRO isn't supported (like in wine), then this is a programming error.

@@ -517,6 +517,8 @@ static bool HasTag(const CONTEXT& Context) {
 // Bvr[0-3] DR0-DR3, Bvr[4] DR6, Bvr[5] DR7, Bcr[7] a tag. ntdll's conversion (dlls/ntdll/unwind.h) maps them to the
 // x64 context's Dr fields under CONTEXT_DEBUG_REGISTERS and back. They read as Windows reports them
 // (DebugRegistersForContext): DR6 with the bits of a hit being delivered, all 0 while DR7 enables nothing.
+#define CONTEXT_ARM64_FEX_YMMSTATE (CONTEXT_ARM64 | 0x00000040)
+
 namespace X64DebugRegisters {
 constexpr uint32_t Tag = 0x52443436; // "64DR"
 
@@ -728,6 +730,10 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
   ARM64_NT_CONTEXT ECContext {};
 
   ECContext.ContextFlags = CONTEXT_ARM64_FULL;
+  if (CPUFeatures->IsFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
+    // Highball's Wine carries the YMM upper halves in V[16..31] when this is set (removed upstream in 2612)
+    ECContext.ContextFlags |= CONTEXT_ARM64_FEX_YMMSTATE;
+  }
 
   auto& State = Thread->CurrentFrame->State;
 

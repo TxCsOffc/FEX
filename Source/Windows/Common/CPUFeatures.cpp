@@ -60,6 +60,7 @@ public:
     ZFR0.SetReg(ReadRegU64(Key, "CP 4024"));
     SMFR0.SetReg(ReadRegU64(Key, "CP 4025"));
     DCZID.SetReg(Get_DCZID_EL0());
+    RegistryCTR = ReadRegU64(Key, "CP 5801");
     FillFeatureFlags();
   }
 };
@@ -101,6 +102,7 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   HostFeatures.ProcessFeatures.SupportsSVE256 = false;
 
   HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU();
+  HostFeatures.SupportsCPUIndexInTPIDR = IsWine && !HostFeatures.SupportsCPUIndexInTPIDRRO; // this build runs on macOS
 
   HostFeatures.ProcessPID = ProcessPID;
   // The ARM64EC frontend maps the JIT's divide traps to STATUS_INTEGER_DIVIDE_BY_ZERO/OVERFLOW

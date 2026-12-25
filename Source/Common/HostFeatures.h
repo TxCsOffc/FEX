@@ -698,7 +698,10 @@ public:
 
   FEXCore::CPUID::ARMFeatureRegisters GetCPUIDFeatureRegisters() const {
     uint64_t CTR = 0;
-#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
+#if defined(_WIN32)
+    // Highball: macOS traps CTR_EL0 reads from user mode; the registry value is used, as FetchHostFeatures does
+    CTR = RegistryCTR;
+#elif defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
     __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
 #endif
 
@@ -727,6 +730,9 @@ public:
 
 protected:
   void FillFeatureFlags();
+#ifdef _WIN32
+  uint64_t RegistryCTR {};
+#endif
 
   uint64_t FeatureBits[(FEXCore::ToUnderlying(Feature::MAX) / (sizeof(uint64_t) * 8)) + 1] {};
 

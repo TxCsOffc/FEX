@@ -689,7 +689,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
     constexpr uint32_t SUPPORTS_RDPID = 1;
 #else
     // RDPID under WIN32 is only supported if CPUIndex is available in TPIDRRO.
-    const uint32_t SUPPORTS_RDPID = SupportsCPUIndexInTPIDRRO;
+    const uint32_t SUPPORTS_RDPID = SupportsCPUIndexInTPIDRRO || CTX->HostFeatures.SupportsCPUIndexInTPIDR;
 #endif
 
     // Disable Enhanced REP MOVS when TSO is enabled.
@@ -1109,7 +1109,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0001h(uint32_t Leaf) con
   constexpr uint32_t SUPPORTS_RDTSCP = 1;
 #else
   // RDTSCP under WIN32 is only supported if CPUIndex is available in TPIDRRO.
-  const uint32_t SUPPORTS_RDTSCP = SupportsCPUIndexInTPIDRRO;
+  const uint32_t SUPPORTS_RDTSCP = SupportsCPUIndexInTPIDRRO || CTX->HostFeatures.SupportsCPUIndexInTPIDR;
 #endif
   FEXCore::CPUID::FunctionResults Res {};
 
