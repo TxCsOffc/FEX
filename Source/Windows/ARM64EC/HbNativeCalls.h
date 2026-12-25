@@ -5,7 +5,12 @@
 // most of the cost of a short system function.
 //   1: functions that do no floating-point arithmetic are called with FPCR as it is. The names below were checked against
 //      the machine code of the engine's DLLs and of ntdll.so, following direct calls.
-//   2 (default): also runs the simplest ones as x64 code inside the JIT, see HbNativeStubs.S.
+//   2: also runs the simplest ones as x64 code inside the JIT, see HbNativeStubs.S.
+//   3 (default): also leaves FPCR alone for calls into the graphics runtime (d3d9, d3d11, d3d12, d3d12core, dxgi), which a
+//      game makes thousands of times a frame. That code does use floating point, and the graphics framework behind it then
+//      runs with NEP and AH set too. NEP keeps the upper lanes of scalar results instead of clearing them; AH changes NaN
+//      signs, min/max of NaNs and signed zeros, and the precision of estimates. This is not proven harmless: it rests on
+//      rendering tests giving the same pixels as mode 0. Use 2 if a game draws something wrong.
 //   0: off.
 // Only modules carrying Wine's builtin signature take part. An exported x64 thunk that was patched (a hook) no longer
 // jumps to the ARM64EC function, so a hook keeps working.
@@ -25,7 +30,16 @@ struct Entry {
   uint64_t Action;
 };
 constexpr size_t TABLE_BITS = 12; // ExitFunction's lookup in Dispatcher.cpp uses bits [13:2] of the target
-static Entry Table[1 << TABLE_BITS];
+struct Range {
+  uint64_t Base;
+  uint64_t Size;
+};
+// Read by the dispatcher (Dispatcher.cpp): the graphics modules, then the functions by address
+static struct {
+  Range Graphics[4];
+  Entry Functions[1 << TABLE_BITS];
+} Shared;
+static auto& Table = Shared.Functions;
 static Entry Collided[32]; // Functions whose slot was taken: direct jumps to them still find their action here
 static std::atomic<size_t> CollidedCount;
 static uint8_t* StubPage;
@@ -72,6 +86,19 @@ static uint64_t Find(uint64_t Target) {
   return 0;
 }
 
+// For jumps with a known target, which the JIT resolves when it translates them
+static uint64_t Action(uint64_t Target) {
+  if (const uint64_t Known = Find(Target)) {
+    return Known;
+  }
+  for (const auto& R : Shared.Graphics) {
+    if (Target - R.Base < __atomic_load_n(&R.Size, __ATOMIC_ACQUIRE)) {
+      return ACTION_KEEP_FPCR;
+    }
+  }
+  return 0;
+}
+
 static bool IsStub(uint64_t RIP) {
   return StubPage && RIP - reinterpret_cast<uint64_t>(StubPage) < sizeof(HbStubCode);
 }
@@ -108,7 +135,7 @@ static bool LocksAsExpected() {
 // Before any guest code runs. Returns the page to report as executable, or null
 static void* Init(bool IsWine) {
   const char* Setting = std::getenv("HB_FEX_NATIVE_CALLS");
-  Mode = !IsWine ? 0 : (Setting && Setting[0] >= '0' && Setting[0] <= '2' && !Setting[1]) ? Setting[0] - '0' : 2;
+  Mode = !IsWine ? 0 : (Setting && Setting[0] >= '0' && Setting[0] <= '3' && !Setting[1]) ? Setting[0] - '0' : 3;
   if (Mode < 2 || !LocksAsExpected()) {
     Mode = std::min(Mode, 1);
     return nullptr;
@@ -153,7 +180,8 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
   const auto Is = [&Name](std::string_view Other) {
     return Name.size() == Other.size() && std::equal(Name.begin(), Name.end(), Other.begin(), [](char A, char B) { return (A | 0x20) == (B | 0x20); });
   };
-  if (!Is("ntdll.dll") && !Is("kernelbase.dll") && !Is("kernel32.dll") && !Is("ucrtbase.dll")) {
+  const bool Graphics = Mode >= 3 && (Is("d3d9.dll") || Is("d3d11.dll") || Is("d3d12.dll") || Is("d3d12core.dll") || Is("dxgi.dll"));
+  if (!Graphics && !Is("ntdll.dll") && !Is("kernelbase.dll") && !Is("kernel32.dll") && !Is("ucrtbase.dll")) {
     return;
   }
   const auto* Image = reinterpret_cast<const uint8_t*>(Base);
@@ -163,6 +191,16 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
     return;
   }
   const auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(Image + Dos->e_lfanew);
+  if (Graphics) {
+    for (auto& R : Shared.Graphics) {
+      if (!R.Size) {
+        R.Base = Base;
+        __atomic_store_n(&R.Size, Nt->OptionalHeader.SizeOfImage, __ATOMIC_RELEASE);
+        break;
+      }
+    }
+    return;
+  }
   const auto& Dir = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
   if (Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !Dir.Size) {
     return;
@@ -218,6 +256,24 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
       if (!Find(Target)) {
         Add(Target, ACTION_KEEP_FPCR);
       }
+    }
+  }
+}
+
+static void HandleImageUnmap(uint64_t Base, uint64_t Size) {
+  for (auto& R : Shared.Graphics) {
+    if (R.Size && R.Base - Base < Size) {
+      __atomic_store_n(&R.Size, 0, __ATOMIC_RELEASE);
+    }
+  }
+  for (auto& E : Table) {
+    if (E.Target && E.Target - Base < Size) {
+      __atomic_store_n(&E.Target, 0, __ATOMIC_RELEASE);
+    }
+  }
+  for (size_t i = 0, Count = CollidedCount.load(); i < Count; ++i) {
+    if (Collided[i].Target - Base < Size) {
+      Collided[i].Target = 0;
     }
   }
 }

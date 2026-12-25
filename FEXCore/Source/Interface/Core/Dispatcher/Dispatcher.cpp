@@ -188,33 +188,43 @@ void Dispatcher::EmitDispatcher() {
   lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
   (void)tbz(TMP1, 0, &l_NotECCode);
 
-  // Highball HB_FEX_NATIVE_CALLS: {target, action} by bits [13:2] of the target
-  ARMEmitter::ForwardLabel l_OrdinaryCall, l_KeepFPCR;
+  // Highball HB_FEX_NATIVE_CALLS (HbNativeCalls::Shared): four {base, size} ranges of modules called with FPCR as it is, then
+  // {target, action} by bits [13:2] of the target
+  constexpr uint32_t GraphicsRanges = 4;
+  ARMEmitter::ForwardLabel l_NotListed, l_KeepFPCR;
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.HbNativeCallTable));
   ubfx(ARMEmitter::Size::i64Bit, TMP2, RipReg, 2, 12);
   add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 4);
-  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP1, 0);
+  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP1, GraphicsRanges * 16);
   sub(TMP1, TMP1, RipReg);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_OrdinaryCall);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_NotListed);
   sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, 1);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_KeepFPCR);
   mov(RipReg, TMP2);
   str(RipReg, STATE_PTR(CpuStateFrame, State.rip));
   (void)b(&l_NotECCode);
 
+  // The guest's flags don't survive a call or return into native code: NZCV is free
+  (void)Bind(&l_NotListed);
+  ldr(TMP4, STATE_PTR(CpuStateFrame, Pointers.HbNativeCallTable));
+  for (uint32_t i = 0; i < GraphicsRanges; ++i) {
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP4, i * 16);
+    sub(TMP1, RipReg, TMP1);
+    cmp(ARMEmitter::Size::i64Bit, TMP1, TMP2);
+    (void)b(ARMEmitter::Condition::CC_LO, &l_KeepFPCR);
+  }
+
+  str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+  mov(EC_CALL_CHECKER_PC_REG, RipReg);
+  ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+  br(TMP2);
+
   (void)Bind(&l_KeepFPCR);
   str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
   mov(EC_CALL_CHECKER_PC_REG, RipReg);
   ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.HbExitFunctionECKeepFPCR));
-  br(TMP2);
-
-  (void)Bind(&l_OrdinaryCall);
-  str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
-
-  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
-  mov(EC_CALL_CHECKER_PC_REG, RipReg);
-  ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
   br(TMP2);
 
   (void)Bind(&l_NotECCode);

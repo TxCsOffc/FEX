@@ -472,6 +472,7 @@ void HandleImageMap(uint64_t Address, bool MainImage = false) {
 
 void HandleImageUnmap(uint64_t Address, uint64_t Size) {
   ImageTracker->HandleImageUnmap(Address, Size);
+  HbNativeCalls::HandleImageUnmap(Address, Size);
 }
 } // namespace
 
@@ -916,7 +917,7 @@ public:
   }
 
   uint64_t HbNativeCallAction(uint64_t Target) override {
-    return HbNativeCalls::Find(Target);
+    return HbNativeCalls::Action(Target);
   }
 
   bool HbIsNativeCallStub(uint64_t RIP) override {
@@ -1659,7 +1660,7 @@ NTSTATUS ThreadInit() {
   FEX::Windows::CallRetStack::InitializeThread(Thread);
   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
   Thread->CurrentFrame->Pointers.HbExitFunctionECKeepFPCR = reinterpret_cast<uintptr_t>(&HbExitFunctionECKeepFPCR);
-  Thread->CurrentFrame->Pointers.HbNativeCallTable = reinterpret_cast<uintptr_t>(HbNativeCalls::Table);
+  Thread->CurrentFrame->Pointers.HbNativeCallTable = reinterpret_cast<uintptr_t>(&HbNativeCalls::Shared);
   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
   CPUArea.StateFrame() = Thread->CurrentFrame;
 
