@@ -72,6 +72,7 @@ extern "C" {
 extern IMAGE_DOS_HEADER __ImageBase; // Provided by the linker
 
 extern void* ExitFunctionEC;
+extern void* HbExitFunctionECKeepFPCR;
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
@@ -459,11 +460,14 @@ bool InitSyscalls() {
   return true;
 }
 
+#include "HbNativeCalls.h"
+
 void HandleImageMap(uint64_t Address, bool MainImage = false) {
   fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
   fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
   InvalidationTracker->HandleImageMap(ModuleName, Address);
   ImageTracker->HandleImageMap(ModulePath, Address, MainImage);
+  HbNativeCalls::HandleImageMap(Address, ModuleName);
 }
 
 void HandleImageUnmap(uint64_t Address, uint64_t Size) {
@@ -911,6 +915,14 @@ public:
     return ImageTracker->LookupExecutableFileSection(Address);
   }
 
+  uint64_t HbNativeCallAction(uint64_t Target) override {
+    return HbNativeCalls::Find(Target);
+  }
+
+  bool HbIsNativeCallStub(uint64_t RIP) override {
+    return HbNativeCalls::IsStub(RIP);
+  }
+
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
   }
@@ -1043,6 +1055,10 @@ NTSTATUS ProcessInit() {
   InvalidationTracker.emplace(*CTX, Threads);
   InvalidationTracker->HbThreadsMutex = &ThreadCreationMutex;
   ImageTracker.emplace(*CTX, false);
+
+  if (void* Stubs = HbNativeCalls::Init(IsWine)) {
+    InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Stubs), FEXCore::Utils::FEX_PAGE_SIZE, PAGE_EXECUTE_READ);
+  }
 
   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
   HandleImageMap(reinterpret_cast<uint64_t>(MainModule), true);
@@ -1642,6 +1658,8 @@ NTSTATUS ThreadInit() {
 
   FEX::Windows::CallRetStack::InitializeThread(Thread);
   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+  Thread->CurrentFrame->Pointers.HbExitFunctionECKeepFPCR = reinterpret_cast<uintptr_t>(&HbExitFunctionECKeepFPCR);
+  Thread->CurrentFrame->Pointers.HbNativeCallTable = reinterpret_cast<uintptr_t>(HbNativeCalls::Table);
   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
   CPUArea.StateFrame() = Thread->CurrentFrame;
 

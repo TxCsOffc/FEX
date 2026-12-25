@@ -404,6 +404,9 @@ struct JITPointers {
    * @{ */
   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
   uint64_t ExitFunctionEC {};
+  // The same without the FPCR change, and the table of functions that take it (Highball HB_FEX_NATIVE_CALLS)
+  uint64_t HbExitFunctionECKeepFPCR {};
+  uint64_t HbNativeCallTable {};
   // Handles a synchronous exception without faulting to jump in to the handler. Frontend specific.
   uint64_t SynchronousExceptionHandler {};
   /**  @} */

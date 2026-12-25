@@ -40,6 +40,15 @@ public:
   virtual bool HbRemoveGuestBlockEntries(FEXCore::Core::InternalThreadState* Thread, uint64_t Entry, uint64_t Block) {
     return false;
   }
+  // Highball HB_FEX_NATIVE_CALLS: how the JIT calls this ARM64EC function: 0 as any other, 1 leaving FPCR alone, otherwise
+  // the address of x64 code to run in its place
+  virtual uint64_t HbNativeCallAction(uint64_t Target) {
+    return 0;
+  }
+  // Such x64 code: its jumps lead to the ARM64EC function it stands for
+  virtual bool HbIsNativeCallStub(uint64_t RIP) {
+    return false;
+  }
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;

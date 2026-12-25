@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+// Highball HB_FEX_NATIVE_CALLS: cheaper calls from x64 code into Wine's ntdll, kernelbase, kernel32 and ucrtbase.
+//
+// Leaving the JIT clears FPCR.NEP/AH and coming back sets them, and each FPCR write stalls an Apple core for about 10 ns:
+// most of the cost of a short system function.
+//   1: functions that do no floating-point arithmetic are called with FPCR as it is. The names below were checked against
+//      the machine code of the engine's DLLs and of ntdll.so, following direct calls.
+//   2 (default): also runs the simplest ones as x64 code inside the JIT, see HbNativeStubs.S.
+//   0: off.
+// Only modules carrying Wine's builtin signature take part. An exported x64 thunk that was patched (a hook) no longer
+// jumps to the ARM64EC function, so a hook keeps working.
+#pragma once
+
+struct HbStub {
+  const char* Name;
+  uint32_t Offset;
+};
+#include "HbNativeStubs.inc"
+
+namespace HbNativeCalls {
+constexpr uint64_t ACTION_KEEP_FPCR = 1; // any larger value is the address of an x64 stub
+
+struct Entry {
+  uint64_t Target;
+  uint64_t Action;
+};
+constexpr size_t TABLE_BITS = 12; // ExitFunction's lookup in Dispatcher.cpp uses bits [13:2] of the target
+static Entry Table[1 << TABLE_BITS];
+static Entry Collided[32]; // Functions whose slot was taken: direct jumps to them still find their action here
+static std::atomic<size_t> CollidedCount;
+static uint8_t* StubPage;
+static int Mode;
+
+static constexpr const char* KeepFPCR[] = {
+  // ntdll
+  "NtClearEvent", "NtDelayExecution", "NtGetCurrentProcessorNumber", "NtQueryPerformanceCounter", "NtReleaseMutant",
+  "NtReleaseSemaphore", "NtResetEvent", "NtSetEvent", "NtWaitForMultipleObjects", "NtWaitForSingleObject", "NtYieldExecution",
+  "RtlAcquireSRWLockExclusive", "RtlAcquireSRWLockShared", "RtlAllocateHeap", "RtlDeleteCriticalSection", "RtlEnterCriticalSection",
+  "RtlFlsGetValue", "RtlFlsSetValue", "RtlFreeHeap", "RtlGetLastWin32Error", "RtlInitializeCriticalSection",
+  "RtlInitializeCriticalSectionAndSpinCount", "RtlInitializeCriticalSectionEx", "RtlInterlockedFlushSList", "RtlInterlockedPopEntrySList",
+  "RtlInterlockedPushEntrySList", "RtlLeaveCriticalSection", "RtlQueryDepthSList", "RtlQueryPerformanceCounter",
+  "RtlQueryPerformanceFrequency", "RtlReAllocateHeap", "RtlReleaseSRWLockExclusive", "RtlReleaseSRWLockShared", "RtlSetLastWin32Error",
+  "RtlSizeHeap", "RtlSleepConditionVariableCS", "RtlSleepConditionVariableSRW", "RtlTryAcquireSRWLockExclusive",
+  "RtlTryAcquireSRWLockShared", "RtlTryEnterCriticalSection", "RtlWaitOnAddress", "RtlWakeAddressAll", "RtlWakeAddressSingle",
+  "RtlWakeAllConditionVariable", "RtlWakeConditionVariable", "memchr", "memcmp", "memcpy", "memmove", "memset",
+  // kernelbase and kernel32
+  "FlsGetValue", "FlsSetValue", "GetCurrentProcess", "GetCurrentProcessId", "GetCurrentProcessorNumber", "GetCurrentThread",
+  "GetCurrentThreadId", "GetLastError", "GetProcessHeap", "GetSystemTimeAsFileTime", "GetTickCount", "GetTickCount64", "HeapAlloc", "HeapFree",
+  "HeapReAlloc", "HeapSize", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseMutex", "ReleaseSemaphore", "ResetEvent",
+  "SetEvent", "SetLastError", "Sleep", "SleepConditionVariableCS", "SleepConditionVariableSRW", "SwitchToThread", "TlsGetValue",
+  "TlsSetValue", "WaitForMultipleObjects", "WaitForMultipleObjectsEx", "WaitForSingleObject", "WaitForSingleObjectEx", "WaitOnAddress",
+  // ucrtbase
+  "_aligned_free", "free", "strchr", "strcmp", "strlen", "strncmp", "strstr", "wcslen"};
+
+// The kernel32 names of functions whose stub carries the ntdll name
+static constexpr std::pair<const char*, const char*> Aliases[] = {{"GetLastError", "RtlGetLastWin32Error"}, {"SetLastError", "RtlSetLastWin32Error"}};
+
+static size_t Slot(uint64_t Target) {
+  return (Target >> 2) & ((1 << TABLE_BITS) - 1);
+}
+
+static uint64_t Find(uint64_t Target) {
+  const auto& E = Table[Slot(Target)];
+  if (E.Target == Target) {
+    return E.Action;
+  }
+  for (size_t i = 0, Count = CollidedCount.load(std::memory_order_acquire); i < Count; ++i) {
+    if (Collided[i].Target == Target) {
+      return Collided[i].Action;
+    }
+  }
+  return 0;
+}
+
+static bool IsStub(uint64_t RIP) {
+  return StubPage && RIP - reinterpret_cast<uint64_t>(StubPage) < sizeof(HbStubCode);
+}
+
+// The stubs write RTL_CRITICAL_SECTION and RTL_SRWLOCK themselves: check that this ntdll uses them the way they expect
+static bool LocksAsExpected() {
+  RTL_CRITICAL_SECTION CS {};
+  RtlInitializeCriticalSection(&CS);
+  bool OK = CS.LockCount == -1 && CS.RecursionCount == 0 && !CS.OwningThread;
+  RtlEnterCriticalSection(&CS);
+  RtlEnterCriticalSection(&CS);
+  OK &= CS.LockCount == 1 && CS.RecursionCount == 2 && reinterpret_cast<uintptr_t>(CS.OwningThread) == GetCurrentThreadId();
+  RtlLeaveCriticalSection(&CS);
+  OK &= CS.LockCount == 0 && CS.RecursionCount == 1;
+  RtlLeaveCriticalSection(&CS);
+  OK &= CS.LockCount == -1 && CS.RecursionCount == 0 && !CS.OwningThread;
+  RtlDeleteCriticalSection(&CS);
+
+  SRWLOCK Lock = SRWLOCK_INIT;
+  const auto Value = [&Lock]() { return *reinterpret_cast<volatile uint64_t*>(&Lock); };
+  RtlAcquireSRWLockExclusive(&Lock);
+  OK &= Value() == 0x10001;
+  RtlReleaseSRWLockExclusive(&Lock);
+  OK &= Value() == 0;
+  RtlAcquireSRWLockShared(&Lock);
+  RtlAcquireSRWLockShared(&Lock);
+  OK &= Value() == 0x20000;
+  RtlReleaseSRWLockShared(&Lock);
+  OK &= Value() == 0x10000;
+  RtlReleaseSRWLockShared(&Lock);
+  return OK && Value() == 0;
+}
+
+// Before any guest code runs. Returns the page to report as executable, or null
+static void* Init(bool IsWine) {
+  const char* Setting = std::getenv("HB_FEX_NATIVE_CALLS");
+  Mode = !IsWine ? 0 : (Setting && Setting[0] >= '0' && Setting[0] <= '2' && !Setting[1]) ? Setting[0] - '0' : 2;
+  if (Mode < 2 || !LocksAsExpected()) {
+    Mode = std::min(Mode, 1);
+    return nullptr;
+  }
+  constexpr size_t Page = FEXCore::Utils::FEX_PAGE_SIZE;
+  static_assert(sizeof(HbStubCode) <= Page);
+  auto* Base = static_cast<uint8_t*>(::VirtualAlloc(nullptr, Page * 2, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE));
+  if (!Base) {
+    Mode = 1;
+    return nullptr;
+  }
+  memset(Base, 0xcc, Page);
+  memcpy(Base, HbStubCode, sizeof(HbStubCode));
+  DWORD Old;
+  if (!::VirtualProtect(Base, Page, PAGE_EXECUTE_READ, &Old)) {
+    Mode = 1;
+    return nullptr;
+  }
+  return StubPage = Base;
+}
+
+static void Add(uint64_t Target, uint64_t Action) {
+  auto& E = Table[Slot(Target)];
+  if (E.Target == Target) {
+    return; // Another name of the same function
+  }
+  if (E.Target) {
+    if (const size_t Count = CollidedCount.load(); Count < std::size(Collided)) {
+      Collided[Count] = {Target, Action};
+      CollidedCount.store(Count + 1, std::memory_order_release);
+    }
+    return;
+  }
+  E.Action = Action;
+  __atomic_store_n(&E.Target, Target, __ATOMIC_RELEASE);
+}
+
+static void HandleImageMap(uint64_t Base, std::string_view Name) {
+  if (!Mode) {
+    return;
+  }
+  const auto Is = [&Name](std::string_view Other) {
+    return Name.size() == Other.size() && std::equal(Name.begin(), Name.end(), Other.begin(), [](char A, char B) { return (A | 0x20) == (B | 0x20); });
+  };
+  if (!Is("ntdll.dll") && !Is("kernelbase.dll") && !Is("kernel32.dll") && !Is("ucrtbase.dll")) {
+    return;
+  }
+  const auto* Image = reinterpret_cast<const uint8_t*>(Base);
+  const auto* Dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(Image);
+  static constexpr char Signature[] = "Wine builtin DLL";
+  if (Dos->e_lfanew < 0x40 + static_cast<LONG>(sizeof(Signature)) || memcmp(Image + 0x40, Signature, sizeof(Signature))) {
+    return;
+  }
+  const auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(Image + Dos->e_lfanew);
+  const auto& Dir = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+  if (Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !Dir.Size) {
+    return;
+  }
+  const auto* Exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(Image + Dir.VirtualAddress);
+  const auto* Names = reinterpret_cast<const uint32_t*>(Image + Exports->AddressOfNames);
+  const auto* Ordinals = reinterpret_cast<const uint16_t*>(Image + Exports->AddressOfNameOrdinals);
+  const auto* Functions = reinterpret_cast<const uint32_t*>(Image + Exports->AddressOfFunctions);
+
+  // The ARM64EC function behind an export: the target of the jump that ends its x64 thunk
+  const auto Resolve = [&](const char* Function) -> uint64_t {
+    size_t Low = 0, High = Exports->NumberOfNames;
+    while (Low < High) {
+      const size_t Middle = (Low + High) / 2;
+      const int Order = strcmp(reinterpret_cast<const char*>(Image + Names[Middle]), Function);
+      if (!Order) {
+        const uint32_t RVA = Functions[Ordinals[Middle]];
+        const uint8_t* Thunk = Image + RVA;
+        static constexpr uint8_t Pattern[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9};
+        if (RVA - Dir.VirtualAddress < Dir.Size || memcmp(Thunk, Pattern, sizeof(Pattern))) {
+          return 0; // Forwarded, or not a thunk into this module
+        }
+        int32_t Offset;
+        memcpy(&Offset, Thunk + sizeof(Pattern), sizeof(Offset));
+        const uint64_t Target = Base + RVA + sizeof(Pattern) + sizeof(Offset) + Offset;
+        return Target - Base < Nt->OptionalHeader.SizeOfImage && RtlIsEcCode(Target) ? Target : 0;
+      }
+      Order < 0 ? Low = Middle + 1 : High = Middle;
+    }
+    return 0;
+  };
+
+  if (StubPage) {
+    auto* Slots = reinterpret_cast<std::atomic<uint64_t>*>(StubPage + FEXCore::Utils::FEX_PAGE_SIZE);
+    for (size_t i = 0; i < std::size(HbStubs); ++i) {
+      const auto AddStub = [&](const char* Function) {
+        if (const uint64_t Target = Resolve(Function)) {
+          uint64_t Empty {};
+          Slots[i].compare_exchange_strong(Empty, Target);
+          Add(Target, reinterpret_cast<uint64_t>(StubPage) + HbStubs[i].Offset);
+        }
+      };
+      AddStub(HbStubs[i].Name);
+      for (const auto& [Alias, Stub] : Aliases) {
+        if (!strcmp(Stub, HbStubs[i].Name)) {
+          AddStub(Alias);
+        }
+      }
+    }
+  }
+  for (const char* Function : KeepFPCR) {
+    if (const uint64_t Target = Resolve(Function)) {
+      if (!Find(Target)) {
+        Add(Target, ACTION_KEEP_FPCR);
+      }
+    }
+  }
+}
+} // namespace HbNativeCalls

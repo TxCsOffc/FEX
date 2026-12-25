@@ -99,7 +99,14 @@ DEF_OP(ExitFunction) {
 
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
-    if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
+    const bool ToEC = NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP);
+    const uint64_t NativeCall = ToEC && !CTX->RequiresRelocatableConstants() ? CTX->SyscallHandler->HbNativeCallAction(NewRIP) : 0;
+    uint64_t PatchSiteAddress = Op->PatchSiteAddress;
+    if (NativeCall > 1) {
+      NewRIP = NativeCall;
+      PatchSiteAddress = 0;
+    }
+    if (ToEC && NativeCall <= 1) {
       str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
       add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
       if (Op->PatchSiteAddress) {
@@ -108,7 +115,11 @@ DEF_OP(ExitFunction) {
       } else {
         InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
       }
-      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+      if (NativeCall) {
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.HbExitFunctionECKeepFPCR));
+      } else {
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+      }
       br(TMP2);
     } else {
 #endif
@@ -208,7 +219,11 @@ DEF_OP(ExitFunction) {
         (void)Bind(&TFUnset);
       }
 
+#ifdef ARCHITECTURE_arm64ec
+      EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, PatchSiteAddress, Op->PatchSiteSize);
+#else
       EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, Op->PatchSiteAddress, Op->PatchSiteSize);
+#endif
       (void)Bind(&l_CallReturn);
 #ifdef ARCHITECTURE_arm64ec
     }
@@ -216,6 +231,17 @@ DEF_OP(ExitFunction) {
   } else {
     ARMEmitter::ForwardLabel SkipFullLookup;
     auto RipReg = GetReg(Op->NewRIP);
+
+#ifdef ARCHITECTURE_arm64ec
+    if (Op->Hint != IR::BranchHint::Return && CTX->SyscallHandler->HbIsNativeCallStub(Entry)) {
+      str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+      mov(ARMEmitter::Size::i64Bit, EC_CALL_CHECKER_PC_REG, RipReg);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.HbExitFunctionECKeepFPCR));
+      br(TMP2);
+      return;
+    }
+#endif
 
     if (Op->Hint == IR::BranchHint::Return) {
       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)

@@ -66,6 +66,8 @@ ExitFunctionEC:
   cbz x17, 1f
   msr fpcr, x16
 1:
+.global HbExitFunctionECKeepFPCR
+HbExitFunctionECKeepFPCR:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
