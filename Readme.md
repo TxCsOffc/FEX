@@ -9,6 +9,9 @@ A fork of [FEX](https://github.com/FEX-Emu/FEX) 2612.1 that builds `libarm64ecfe
 - **Calls stay predicted.** With Highball's call-return epoch on, linked calls were patched in as `b` instead of `bl`, so every matching return was mispredicted.
 - **Translated code sits near the libraries** (`HB_FEX_NEAR=0` turns it off). On an M5 Max an indirect branch to a target more than a few GB away costs 1.5-2 ns extra; the code buffer used to be terabytes away.
 - **A second, hashed block cache** in the dispatcher: programs with thousands of call targets no longer go through a lock and a map lookup on every miss.
+- **New code is translated once.** FEX follows branches from every entry it meets, so a function with a big `switch` was translated again from each case, up to 20 times. A block that is already translated now ends the unit there (`HB_FEX_KNOWN_BLOCKS=0` turns it off).
+- **Less work per new block:** no `QueryPerformanceCounter` system calls while translating, half as many write-protection switches of the code memory.
+- **Profile-guided build** (`HB_PGO_GEN`, `HB_PGO_USE`), used for the released file.
 
 ## Numbers
 
@@ -26,10 +29,11 @@ M5 Max, macOS 27.3, Wine 11.23, Highball's engine settings. "Before" is FEX 2610
 | 5 million direct calls | 26.2 ms | 5.8 ms | 3.7 ms |
 | 1 million nested calls | 35.6 ms | 7.0 ms | 6.2 ms |
 | D3D11, 9000 draws + 36000 locks, CPU per frame | 5.1 ms | 1.6 ms | 1.5 ms |
-| 20000 new functions translated | 164 ms | 160 ms | 103 ms |
+| A small new function, first run | 3.7 us | 3.4 us | 3.3 us |
+| Microsoft's shader compiler (`d3dcompiler_47`), first run | 195 ms | 137 ms | 92 ms |
 | Data written next to code, 100000 times | 0.2 ms | 0.2 ms | 780 ms |
 
-Atomics, SSE, sorting and pointer chasing are about equal in all three. Locks and the first translation of new code are still slower than CrossArch.
+Atomics, SSE, sorting and pointer chasing are about equal in all three. Locks, direct calls and the first run of big programs are still slower than CrossArch.
 
 **These are small test programs, not games.** No game frame rate has been measured with this build yet. It passes the correctness tests in [`macos-bench`](macos-bench) and draws the same pixels as the build before in our D3D11 and D3D12 test scenes.
 
@@ -44,6 +48,8 @@ git submodule update --init --recursive
 cmake -G Ninja -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/Data/CMake/toolchain_mingw.cmake -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_CCACHE=OFF -DENABLE_LTO=False -DTUNE_CPU=apple-m1 -DTUNE_ARCH=generic
 ninja -C build arm64ecfex
 ```
+
+That is the plain build. For the profile-guided one, configure a second build directory with `-DHB_PGO_GEN=ON` and use its DLL: each program writes `C:\fexprof-<pid>.profraw` when it ends. Merge the files with `llvm-profdata merge -o fex.profdata *.profraw`, then configure a third one with `-DHB_PGO_USE=/full/path/fex.profdata`.
 
 Keep a copy of the old file, then put `build/Bin/libarm64ecfex.dll` in as `xtajit64.dll`, in the engine (`lib/wine/aarch64-windows`) and in the bottle's `drive_c/windows/system32`: Wine loads the bottle's copy. It relies on Highball's Wine patches and on the engine's settings; `HB_FEX_MAPJIT=1` in particular, without it new code translates about four times slower.
 
