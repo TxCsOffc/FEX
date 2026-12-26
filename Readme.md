@@ -1,3 +1,58 @@
+# FEX for Windows games on Apple silicon (macOS, ARM64EC)
+
+A fork of [FEX](https://github.com/FEX-Emu/FEX) 2612.1 that builds `libarm64ecfex.dll`, the x86-64 translator an ARM64EC Wine loads as `xtajit64.dll`, for Wine on macOS. No Rosetta. It is made for the arm64 Wine 11.23 engines of [Highball](https://github.com/gauthierpiarrette/highball-engine); it is not an official FEX or Highball build. Upstream's readme follows below.
+
+## What is different from FEX 2612.1
+
+- **Highball's 35 FEX patches**, ported from FEX 2610: x86-64 exceptions and x87 details, self-modifying code, hardware TSO in every thread, `MAP_JIT`. By Gauthier Piarrette (0001-0033 except 0031), Tarik Caramanico (0031), Inesh Dey (0034) and TxCsOffc (0035); details in [highball-engine](https://github.com/gauthierpiarrette/highball-engine/tree/main/fex).
+- **Cheap calls into Windows functions** (`HB_FEX_NATIVE_CALLS`, 0-3, default 3). FEX wrote FPCR twice on every call from x64 into native code, which stalls Apple cores. Functions without float math no longer do it, and the simplest ones (locks, thread id, TLS, `QueryPerformanceCounter`) are answered without leaving translated code. The stubs check at start that this Wine keeps its locks and its clock the way they expect, and stay off if not.
+- **Calls stay predicted.** With Highball's call-return epoch on, linked calls were patched in as `b` instead of `bl`, so every matching return was mispredicted.
+- **Translated code sits near the libraries** (`HB_FEX_NEAR=0` turns it off). On an M5 Max an indirect branch to a target more than a few GB away costs 1.5-2 ns extra; the code buffer used to be terabytes away.
+- **A second, hashed block cache** in the dispatcher: programs with thousands of call targets no longer go through a lock and a map lookup on every miss.
+
+## Numbers
+
+M5 Max, macOS 27.3, Wine 11.23, Highball's engine settings. "Before" is FEX 2610 with the same 35 patches, CrossArch is Apple's own translator (`libcrossarchitecture`) in the same Wine. Lower is better.
+
+| | before | this fork | CrossArch |
+|---|---|---|---|
+| `GetCurrentThreadId` | 25.7 ns | 1.6 ns | 1.0 ns |
+| Critical section, enter + leave | 57 ns | 6.7 ns | 3.3 ns |
+| SRW lock, acquire + release | 72 ns | 12.5 ns | 7.7 ns |
+| `TlsGetValue` | 25.6 ns | 2.4 ns | 1.9 ns |
+| `HeapAlloc` + `HeapFree` | 128 ns | 29.6 ns | 34.9 ns |
+| `WaitForSingleObject`, signalled | 62 ns | 41 ns | 41.6 ns |
+| `QueryPerformanceCounter` | 43.6 ns | 12.7 ns | 13.0 ns |
+| 5 million direct calls | 26.2 ms | 5.8 ms | 3.7 ms |
+| 1 million nested calls | 35.6 ms | 7.0 ms | 6.2 ms |
+| D3D11, 9000 draws + 36000 locks, CPU per frame | 5.1 ms | 1.6 ms | 1.5 ms |
+| 20000 new functions translated | 164 ms | 160 ms | 103 ms |
+| Data written next to code, 100000 times | 0.2 ms | 0.2 ms | 780 ms |
+
+Atomics, SSE, sorting and pointer chasing are about equal in all three. Locks and the first translation of new code are still slower than CrossArch.
+
+**These are small test programs, not games.** No game frame rate has been measured with this build yet. It passes the correctness tests in [`macos-bench`](macos-bench) and draws the same pixels as the build before in our D3D11 and D3D12 test scenes.
+
+Known gaps: GFNI is not advertised, and 7 x87 details (environment pointers and similar) are not exact, as before.
+
+## Build and use
+
+With [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) in `PATH`:
+
+```sh
+git submodule update --init --recursive
+cmake -G Ninja -B build -DCMAKE_TOOLCHAIN_FILE=$PWD/Data/CMake/toolchain_mingw.cmake -DMINGW_TRIPLE=arm64ec-w64-mingw32 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_ASSERTIONS=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_CCACHE=OFF -DENABLE_LTO=False -DTUNE_CPU=apple-m1 -DTUNE_ARCH=generic
+ninja -C build arm64ecfex
+```
+
+Keep a copy of the old file, then put `build/Bin/libarm64ecfex.dll` in as `xtajit64.dll`, in the engine (`lib/wine/aarch64-windows`) and in the bottle's `drive_c/windows/system32`: Wine loads the bottle's copy. It relies on Highball's Wine patches and on the engine's settings; `HB_FEX_MAPJIT=1` in particular, without it new code translates about four times slower.
+
+If a game draws something wrong, try `HB_FEX_NATIVE_CALLS=2`, then `0`.
+
+Written with help from Claude. Licence: MIT, like FEX.
+
+---
+
 [中文](https://github.com/FEX-Emu/FEX/blob/main/docs/Readme_CN.md)
 # FEX: Emulate x86 Programs on ARM64
 FEX allows you to run x86 applications on ARM64 Linux devices, similar to qemu-user and box64.
