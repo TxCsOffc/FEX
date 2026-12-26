@@ -231,7 +231,22 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel NoBlock;
 
   if (DisableL2Cache()) {
-    (void)b(&NoBlock);
+    // LookupCache::GetHashEntry. L1 is not updated from here: another thread may be invalidating this entry.
+    ldr(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, LookupCache::HASH_SIZE);
+    eor(ARMEmitter::Size::i64Bit, TMP2, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, LookupCache::HASH_SHIFT);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, LookupCache::HASH_ENTRIES - 1);
+    add(TMP4, TMP4, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP4, 0);
+    sub(TMP2, TMP2, RipReg);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NoBlock);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NoBlock);
+
+    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, HbHashHitBudget));
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, HbHashHitBudget));
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
+    br(TMP4);
   } else {
     // This is the block cache lookup routine
     // It matches what is going on it LookupCache.h::FindBlock

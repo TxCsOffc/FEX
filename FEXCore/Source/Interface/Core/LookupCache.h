@@ -394,7 +394,20 @@ public:
     Shared = &NewMap;
   }
 
+  // Highball: with the L2 cache off (its default), every branch the L1 cache has no entry for went through the C++ lookup
+  // and its lock, ~90 ns. L1 is indexed by the low address bits and starts at 8k entries, so two targets 8 KB apart evict
+  // each other. This table, at the end of the unused L2 memory just below L1, is indexed by a hash of the address and
+  // probed by the dispatcher. Filled and invalidated together with L1.
+  constexpr static size_t HASH_ENTRIES = 128 * 1024; // Must be a power of 2
+  constexpr static size_t HASH_SHIFT = 17;
+  constexpr static size_t HASH_SIZE = HASH_ENTRIES * sizeof(LookupCacheEntry);
+
   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+    uint64_t Lookups = 1;
+    if (Thread->CurrentFrame->HbHashHitBudget == 0) {
+      Lookups = Thread->CurrentFrame->HbHashHitBudget = FEXCore::Core::CpuStateFrame::HB_HASH_HIT_BATCH;
+    }
+
     // Try L1, no lock needed
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
@@ -441,7 +454,7 @@ public:
     }
 
     if (HostPtr && DynamicL1Cache()) {
-      UpdateDynamicL1Stats(Thread, Address, HostPtr);
+      UpdateDynamicL1Stats(Thread, Address, HostPtr, Lookups);
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
@@ -449,17 +462,18 @@ public:
     return HostPtr;
   }
 
-  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode, uint64_t Lookups) {
     // If host pointer was found in L2 or L3, then add it to the counter.
     // Keeping track not L1 misses, but specifically L2/L3 hits.
-    ++L2L3CacheHits;
+    L2L3CacheHits += Lookups;
 
     const auto CurrentTime = std::chrono::system_clock::now();
     const auto Period = CurrentTime - LastPeriod;
-    if (Period >= SamplePeriod) {
+    // Highball: don't wait out the period (it doubled once a second, 7 s to full size) when it is clearly too small
+    if (Period >= SamplePeriod || (L2L3CacheHits >= CurrentL1Entries / 2 && CurrentL1Entries < MAX_L1_ENTRIES)) {
       // If larger than the sample period then check if we need to increase L1 cache size.
       const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
+                                      static_cast<double>(std::max<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count(), 1)) * 1000.0;
 
       if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
         if (CurrentL1Entries < MAX_L1_ENTRIES) {
@@ -550,6 +564,13 @@ public:
       // and it hasn't been thoroughly tested
     }
 
+    if (DisableL2Cache()) {
+      auto& HashEntry = GetHashEntry(Address);
+      if (HashEntry.GuestCode == Address) {
+        HashEntry.GuestCode = 0;
+      }
+    }
+
     if (!DisableL2Cache()) {
       // Do full map
       Address = Address & (VirtualMemSize - 1);
@@ -633,6 +654,10 @@ public:
   }
 
 private:
+  LookupCacheEntry& GetHashEntry(uint64_t Address) {
+    return reinterpret_cast<LookupCacheEntry*>(L1Pointer - HASH_SIZE)[(Address ^ (Address >> HASH_SHIFT)) & (HASH_ENTRIES - 1)];
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
     L1Entry.GuestCode = GuestAddress;
@@ -650,6 +675,12 @@ private:
 
     // Do L1
     AddL1Entry(Address, Entry.HostCode);
+
+    if (DisableL2Cache()) {
+      auto& HashEntry = GetHashEntry(Address);
+      HashEntry.GuestCode = Address;
+      HashEntry.HostCode = Entry.HostCode;
+    }
 
     if (!DisableL2Cache() && !L1Only) {
       // Do ful map

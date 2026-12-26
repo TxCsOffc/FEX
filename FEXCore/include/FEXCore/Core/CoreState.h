@@ -504,6 +504,11 @@ struct CpuStateFrame {
   // is odd), different addresses would need two generations about 2^47 apart.
   static constexpr uint64_t CALLRET_EPOCH_STEP = 0x9E37'79B9'7F4A'7C15ULL;
   alignas(8) uint64_t CallRetEpoch {CALLRET_EPOCH_STEP};
+
+  // Highball: lookups the dispatcher may still answer from the hashed cache (LookupCache::HASH_ENTRIES) before it goes
+  // through the C++ lookup once, which is where the L1 cache learns that it is too small.
+  static constexpr uint64_t HB_HASH_HIT_BATCH = 256;
+  uint64_t HbHashHitBudget {HB_HASH_HIT_BATCH};
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");

@@ -169,6 +169,21 @@ STUB RtlReleaseSRWLockShared
   jne 2b
   ret
 1:SLOW
+// Wine: mach_continuous_time() in units of 100 ns. That is the ARM counter FEX's RDTSCP returns times 64 (TimerAsExpected
+// checks both), at 24 MHz: counter * 5 / 12
+STUB RtlQueryPerformanceCounter
+  mov r8, rcx
+  rdtscp
+  shl rdx, 32
+  or rax, rdx
+  shr rax, 6
+  lea rax, [rax + 4 * rax]
+  movabs rdx, 0xaaaaaaaaaaaaaaab
+  mul rdx
+  shr rdx, 3
+  mov qword ptr [r8], rdx
+  mov eax, 1
+  ret
 .balign 32, 0xcc
 .globl StubsEnd
 StubsEnd:

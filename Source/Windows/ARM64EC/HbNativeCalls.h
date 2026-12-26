@@ -67,7 +67,8 @@ static constexpr const char* KeepFPCR[] = {
   "_aligned_free", "free", "strchr", "strcmp", "strlen", "strncmp", "strstr", "wcslen"};
 
 // The kernel32 names of functions whose stub carries the ntdll name
-static constexpr std::pair<const char*, const char*> Aliases[] = {{"GetLastError", "RtlGetLastWin32Error"}, {"SetLastError", "RtlSetLastWin32Error"}};
+static constexpr std::pair<const char*, const char*> Aliases[] = {{"GetLastError", "RtlGetLastWin32Error"}, {"SetLastError", "RtlSetLastWin32Error"},
+                                                               {"QueryPerformanceCounter", "RtlQueryPerformanceCounter"}};
 
 static size_t Slot(uint64_t Target) {
   return (Target >> 2) & ((1 << TABLE_BITS) - 1);
@@ -130,6 +131,34 @@ static bool LocksAsExpected() {
   OK &= Value() == 0x10000;
   RtlReleaseSRWLockShared(&Lock);
   return OK && Value() == 0;
+}
+
+// The timer stub computes what Wine's function returns from the counter: check the counter's rate, the scale FEX gives the
+// TSC, and that both agree, time the Mac slept included
+static bool TimerAsExpected() {
+  FEX_CONFIG_OPT(SmallTSCScale, SMALLTSCSCALE);
+  const auto Counter = []() {
+    uint64_t Value;
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(Value));
+    return Value;
+  };
+  uint64_t Frequency;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(Frequency));
+  LARGE_INTEGER Rate {};
+  RtlQueryPerformanceFrequency(&Rate);
+  if (Frequency != 24'000'000 || Rate.QuadPart != 10'000'000 || !SmallTSCScale()) {
+    return false;
+  }
+  for (int i = 0; i < 64; ++i) {
+    LARGE_INTEGER Value {};
+    const uint64_t Before = Counter() * 5 / 12;
+    RtlQueryPerformanceCounter(&Value);
+    const uint64_t After = Counter() * 5 / 12;
+    if (static_cast<uint64_t>(Value.QuadPart) < Before || static_cast<uint64_t>(Value.QuadPart) > After) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Before any guest code runs. Returns the page to report as executable, or null
@@ -234,8 +263,12 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
   };
 
   if (StubPage) {
+    static const bool Timer = TimerAsExpected();
     auto* Slots = reinterpret_cast<std::atomic<uint64_t>*>(StubPage + FEXCore::Utils::FEX_PAGE_SIZE);
     for (size_t i = 0; i < std::size(HbStubs); ++i) {
+      if (!Timer && !strcmp(HbStubs[i].Name, "RtlQueryPerformanceCounter")) {
+        continue;
+      }
       const auto AddStub = [&](const char* Function) {
         if (const uint64_t Target = Resolve(Function)) {
           uint64_t Empty {};
