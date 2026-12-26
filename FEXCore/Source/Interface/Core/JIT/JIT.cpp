@@ -629,10 +629,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
-  // Highball: with the call-return epoch another stp sits between the adr and the branch. Without this every linked call
-  // became a plain `b`, and the matching `ret` was mispredicted.
-  const bool UseCallRetEpoch = static_cast<Context::ContextImpl*>(Thread->CTX)->CallRetEpochEnabled();
-  ExpectedKnownCallMarkerEmit.adr(TMP1, UseCallRetEpoch ? 0x10 : 0xC);
+  ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
 
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
   const uint64_t LinkLockBegin = Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
@@ -646,7 +643,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
-  uintptr_t KnownCallMarkerAddr = CallerAddress - (UseCallRetEpoch ? 0xC : 0x8);
+  uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
   uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
   if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
     // Directly patch the callsite with the appropriate branch instruction.

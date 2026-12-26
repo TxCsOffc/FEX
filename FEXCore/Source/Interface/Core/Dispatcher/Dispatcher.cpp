@@ -147,15 +147,12 @@ void Dispatcher::EmitDispatcher() {
   // using the call-ret stack to avoid unbalancing it.
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+  if (CTX->CallRetEpochEnabled()) {
+    HbLoadCallRetEpoch(TMP3);
+    sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
+  }
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
-
-  if (CTX->CallRetEpochEnabled()) {
-    ldr(TMP1, REG_CALLRET_SP, 0x10);
-    HbLoadCallRetEpoch(TMP3);
-    sub(TMP1, TMP1, TMP3);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
-  }
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, CTX->CallRetEntrySize());
@@ -567,9 +564,6 @@ void Dispatcher::EmitDispatcher() {
     // load static regs
     FillStaticRegs();
     stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CTX->CallRetEntrySize());
-    if (CTX->CallRetEpochEnabled()) {
-      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, 0x10);
-    }
 
     // Now go back to the regular dispatcher loop
     (void)b(&LoopTop);

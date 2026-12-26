@@ -556,7 +556,7 @@ public:
   }
 
   int32_t CallRetEntrySize() const {
-    return CallRetEpochEnabled() ? 0x20 : 0x10;
+    return 0x10;
   }
 
   bool SoftwareRNGEnabled() const {

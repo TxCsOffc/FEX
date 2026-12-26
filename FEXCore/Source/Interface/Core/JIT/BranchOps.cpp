@@ -48,19 +48,15 @@ DEF_OP(ExitFunction) {
 
   const bool UseCallRetEpoch = CTX->CallRetEpochEnabled();
   const int32_t CallRetEntrySize = CTX->CallRetEntrySize();
-  auto LoadCallRetEpoch = [&] {
-    if (UseCallRetEpoch) {
-      HbLoadCallRetEpoch(TMP3);
+  // Returns the register holding the address to store: the guest return address, plus the generation with the epoch on.
+  // Nothing may be emitted between the adr, the stp and the branch after it, the block linker looks for them.
+  auto CallRetTag = [&](ARMEmitter::XRegister GuestRIP) -> ARMEmitter::XRegister {
+    if (!UseCallRetEpoch) {
+      return GuestRIP;
     }
-  };
-  auto StoreCallRetEpoch = [&](bool Valid) {
-    if (UseCallRetEpoch) {
-      if (Valid) {
-        stp<ARMEmitter::IndexType::OFFSET>(TMP3, ARMEmitter::XReg::zr, REG_CALLRET_SP, 0x10);
-      } else {
-        stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, 0x10);
-      }
-    }
+    HbLoadCallRetEpoch(TMP3);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, GuestRIP);
+    return TMP3;
   };
 
   ResetStack();
@@ -197,13 +193,11 @@ DEF_OP(ExitFunction) {
         if (!Op->CallReturnBlock.IsInvalid()) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
-          LoadCallRetEpoch();
+          const auto Tag = CallRetTag(CallReturnAddressReg);
           (void)adr(TMP1, &l_CallReturn);
-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
-          StoreCallRetEpoch(true);
+          stp<ARMEmitter::IndexType::PRE>(Tag, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
         } else {
           stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CallRetEntrySize);
-          StoreCallRetEpoch(false);
         }
       } else if (Op->Hint == IR::BranchHint::CheckTF) {
         ARMEmitter::ForwardLabel TFUnset;
@@ -244,18 +238,12 @@ DEF_OP(ExitFunction) {
     if (Op->Hint == IR::BranchHint::Return) {
       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, CallRetEntrySize);
-      sub(TMP1, TMP1, RipReg.X());
-      ARMEmitter::ForwardLabel LookupReturnTarget;
       if (UseCallRetEpoch) {
-        (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LookupReturnTarget);
-        ldur(TMP1, REG_CALLRET_SP, -0x10);
         HbLoadCallRetEpoch(TMP3);
         sub(TMP1, TMP1, TMP3);
       }
+      sub(TMP1, TMP1, RipReg.X());
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
-      if (UseCallRetEpoch) {
-        (void)Bind(&LookupReturnTarget);
-      }
     }
 
     // L1 Cache
@@ -280,13 +268,11 @@ DEF_OP(ExitFunction) {
       if (!Op->CallReturnBlock.IsInvalid()) {
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
-        LoadCallRetEpoch();
+        const auto Tag = CallRetTag(CallReturnAddressReg);
         (void)adr(TMP1, &l_CallReturn);
-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
-        StoreCallRetEpoch(true);
+        stp<ARMEmitter::IndexType::PRE>(Tag, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
       } else {
         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -CallRetEntrySize);
-        StoreCallRetEpoch(false);
       }
       blr(TMP2);
       (void)Bind(&l_CallReturn);

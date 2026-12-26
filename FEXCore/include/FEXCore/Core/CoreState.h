@@ -499,8 +499,11 @@ struct CpuStateFrame {
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
 
-  // Return-cache entries carry this generation when bulk clearing is disabled.
-  alignas(8) uint64_t CallRetEpoch {1};
+  // Return-cache entries carry this generation when bulk clearing is disabled: the guest address is stored with the
+  // generation times an odd constant added. The same address from another generation never compares equal (the constant
+  // is odd), different addresses would need two generations about 2^47 apart.
+  static constexpr uint64_t CALLRET_EPOCH_STEP = 0x9E37'79B9'7F4A'7C15ULL;
+  alignas(8) uint64_t CallRetEpoch {CALLRET_EPOCH_STEP};
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");

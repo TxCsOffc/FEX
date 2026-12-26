@@ -1832,7 +1832,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
 
 void ContextImpl::ResetThreadCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
   if (CallRetEpochEnabled()) {
-    std::atomic_ref(Thread->CurrentFrame->CallRetEpoch).fetch_add(1, std::memory_order_release);
+    std::atomic_ref(Thread->CurrentFrame->CallRetEpoch).fetch_add(FEXCore::Core::CpuStateFrame::CALLRET_EPOCH_STEP, std::memory_order_release);
     return;
   }
   Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
