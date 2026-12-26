@@ -991,6 +991,10 @@ NTSTATUS ProcessInit() {
   if (const char* Setting = std::getenv("HB_FEX_MAPJIT"); Setting && Setting[0] == '1') {
     FEXCore::Context::HbJitWriteFn = HbJitWriteToggle;
   }
+  // Highball HB_FEX_NEAR=0: leave executable memory where top-down allocation puts it (see AllocatorHooks.h)
+  if (const char* Setting = std::getenv("HB_FEX_NEAR"); !Setting || Setting[0] != '0') {
+    FEXCore::Allocator::HbNearAnchor = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+  }
   // Highball HB_FEX_LAZY_AFP=1: the JIT uses FPCR.NEP but not FPCR.AH (x86 MIN/MAX and RCP/RSQRT are emulated as on
   // hosts without AFP), and NEP stays set while native code and FEX's helpers run, so calls between x64 and ARM64EC
   // code stop writing FPCR, which serializes the core on Apple chips. NEP only changes the upper lanes of scalar

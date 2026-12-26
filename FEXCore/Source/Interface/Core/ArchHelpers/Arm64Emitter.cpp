@@ -634,6 +634,16 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
   }
 }
 
+void Arm64Emitter::HbLoadCallRetEpoch(ARMEmitter::Register Dst) {
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch) < 4096);
+  add(ARMEmitter::Size::i64Bit, Dst, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
+  if (EmitterCTX->HostFeatures.SupportsRCPC) {
+    ldapr(Dst.X(), Dst);
+  } else {
+    ldar(Dst.X(), Dst);
+  }
+}
+
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
 #ifndef VIXL_SIMULATOR
   const bool SupportsAFP = EmitterCTX->HostFeatures.SupportsAFP;

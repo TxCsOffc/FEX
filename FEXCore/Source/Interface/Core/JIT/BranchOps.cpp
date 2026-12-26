@@ -50,9 +50,7 @@ DEF_OP(ExitFunction) {
   const int32_t CallRetEntrySize = CTX->CallRetEntrySize();
   auto LoadCallRetEpoch = [&] {
     if (UseCallRetEpoch) {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
-      add(TMP3, STATE, TMP3);
-      ldar(TMP3, TMP3);
+      HbLoadCallRetEpoch(TMP3);
     }
   };
   auto StoreCallRetEpoch = [&](bool Valid) {
@@ -251,9 +249,7 @@ DEF_OP(ExitFunction) {
       if (UseCallRetEpoch) {
         (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LookupReturnTarget);
         ldur(TMP1, REG_CALLRET_SP, -0x10);
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP3, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
-        add(TMP3, STATE, TMP3);
-        ldar(TMP3, TMP3);
+        HbLoadCallRetEpoch(TMP3);
         sub(TMP1, TMP1, TMP3);
       }
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);

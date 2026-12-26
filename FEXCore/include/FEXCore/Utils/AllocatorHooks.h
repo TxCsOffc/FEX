@@ -46,6 +46,9 @@ FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 FEX_DEFAULT_VISIBILITY void ClearHooks();
 
 #ifdef _WIN32
+// Highball HB_FEX_NEAR (default on, 0 = off): address executable memory is placed close to, 0 = anywhere
+FEX_DEFAULT_VISIBILITY extern uintptr_t HbNearAnchor;
+
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
   // Allocate top-down to avoid polluting the lower VA space, as even on 64-bit some programs (i.e. LuaJIT) require allocations below 4GB.
   DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
@@ -55,6 +58,26 @@ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Co
     Parameter.Type = MemExtendedParameterAttributeFlags;
     Parameter.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
   };
+  if (Execute && !Base && HbNearAnchor) {
+    // Highball: Apple cores predict an indirect branch or return to a target further than about 4 GB away 1.5-2 ns
+    // slower, and translated code calls ARM64EC code all the time. Top-down memory is 8 TB away from the libraries,
+    // so ask for a place close to them: above this library, where Wine (which maps libraries downwards) puts nothing,
+    // or well below it. Any address is fine if all of these are taken.
+    constexpr uintptr_t Step = 256ull << 20;
+    const uintptr_t Anchor = HbNearAnchor & ~(Step - 1);
+    for (uintptr_t Up = 2; Up <= 10; ++Up) {
+      if (void* Ptr = ::VirtualAlloc2(nullptr, reinterpret_cast<void*>(Anchor + Up * Step), Size, MEM_RESERVE | (Commit ? MEM_COMMIT : 0),
+                                      PAGE_EXECUTE_READWRITE, &Parameter, 1)) {
+        return Ptr;
+      }
+    }
+    for (uintptr_t Down = 4; Down <= 8 && Size <= (2ull << 30); ++Down) {
+      if (void* Ptr = ::VirtualAlloc2(nullptr, reinterpret_cast<void*>((Anchor - Down * Step - Size) & ~0xffffull), Size,
+                                      MEM_RESERVE | (Commit ? MEM_COMMIT : 0), PAGE_EXECUTE_READWRITE, &Parameter, 1)) {
+        return Ptr;
+      }
+    }
+  }
   return ::VirtualAlloc2(nullptr, Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, Execute ? &Parameter : nullptr,
                          Execute ? 1 : 0);
 #else

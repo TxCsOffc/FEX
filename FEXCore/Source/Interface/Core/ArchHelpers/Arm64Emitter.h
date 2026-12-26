@@ -143,6 +143,9 @@ protected:
     // not load predicates, even if set to true, on host systems that do not support SVE.
     bool SetPredRegs {};
   };
+  // Highball: Dst = CpuStateFrame::CallRetEpoch, acquire. ldapr where the host has it: ldar also waits for every earlier
+  // store-release and atomic, right after a guest lock operation that is a stall.
+  void HbLoadCallRetEpoch(ARMEmitter::Register Dst);
   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
 
   // Correlate an ARM register back to an x86 register index.

@@ -1966,5 +1966,6 @@ void ContextImpl::ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fe
 #ifdef _WIN32
 namespace FEXCore::Allocator {
 bool (*HbZeroPagesHook)(void* Ptr, size_t Size, uint32_t WinProt) = nullptr;
+uintptr_t HbNearAnchor = 0;
 }
 #endif
