@@ -875,14 +875,21 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
   static_assert(offsetof(FEXCore::Core::CpuStateFrame, DebugEventsPad) + sizeof(uint16_t) ==
                 offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) + sizeof(uint64_t));
   ldr(TMP2, STATE_PTR(CpuStateFrame, SuspendDoorbell));
-  ARMEmitter::ForwardLabel l_NoSuspend;
-  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_NoSuspend);
-  brk(SuspendMagic);
-  (void)Bind(&l_NoSuspend);
+  if (DebugData && !DebugData->GuestOpcodes.empty()) {
+    // Emit cbnz (not-taken in the common case) to an out-of-line brk #0xCAFE at the end of the unit,
+    // avoiding a taken branch and dead brk inside hot loops and function entries.
+    PendingSuspendTraps.push_back({{}, DebugData->GuestOpcodes.back().GuestEntryOffset});
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP2, &PendingSuspendTraps.back().Label);
+  } else {
+    ARMEmitter::ForwardLabel l_NoSuspend;
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_NoSuspend);
+    brk(SuspendMagic);
+    (void)Bind(&l_NoSuspend);
+  }
 #endif
 }
 
-void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool EmitSuspendCheck) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.
   adr_OrRestart(TMP1, &HeaderLabel);
@@ -903,8 +910,329 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
     }
   }
 
-  EmitSuspendInterruptCheck();
+  if (EmitSuspendCheck) {
+    EmitSuspendInterruptCheck();
+  }
 }
+
+#ifdef ARCHITECTURE_arm64ec
+bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, uint64_t EntryAddr) {
+  if (!CTX->HostFeatures.SupportsAtomics || CTX->RequiresRelocatableConstants() || !CTX->SyscallHandler) {
+    return false;
+  }
+  const auto Info = CTX->SyscallHandler->HbLookupDirectStub(EntryAddr);
+  using K = FEXCore::HLE::HbNativeStubKind;
+  if (Info.Kind == K::None) {
+    return false;
+  }
+
+  const auto RAX = StaticRegisters[X86State::REG_RAX];
+  const auto RCX = StaticRegisters[X86State::REG_RCX];
+  const auto RDX = StaticRegisters[X86State::REG_RDX];
+  const auto RSP = StaticRegisters[X86State::REG_RSP];
+  constexpr auto TEB = ARMEmitter::XReg::x18;
+  const bool UseCallRetEpoch = CTX->CallRetEpochEnabled();
+  const int32_t CallRetEntrySize = CTX->CallRetEntrySize();
+  // Under Apple hardware TSO every load has acquire semantics and every store has release semantics,
+  // so plain LSE cas gives full lock acquire/release ordering at ~3x lower latency than casa/casl.
+  const bool HardwareTSO = CTX->IsHardwareTSOSupported();
+  auto CasAcquire = [&](ARMEmitter::WRegister Rs, ARMEmitter::WRegister Rt, ARMEmitter::Register Rn) {
+    if (HardwareTSO) {
+      cas(Rs, Rt, Rn);
+    } else {
+      casa(Rs, Rt, Rn);
+    }
+  };
+  auto CasRelease = [&](ARMEmitter::WRegister Rs, ARMEmitter::WRegister Rt, ARMEmitter::Register Rn) {
+    if (HardwareTSO) {
+      cas(Rs, Rt, Rn);
+    } else {
+      casl(Rs, Rt, Rn);
+    }
+  };
+
+  auto EmitSlowEC = [&]() {
+    str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, RSP, 0);
+    LoadConstant(ARMEmitter::Size::i64Bit, EC_CALL_CHECKER_PC_REG, Info.SlowTarget);
+    ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.HbExitFunctionECKeepFPCR));
+    br(TMP2);
+  };
+
+  auto EmitFastReturn = [&]() {
+    ldr<ARMEmitter::IndexType::POST>(TMP4, RSP, 8);
+    ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, CallRetEntrySize);
+    if (UseCallRetEpoch) {
+      HbLoadCallRetEpoch(TMP3);
+      sub(TMP1, TMP1, TMP3);
+    }
+    sub(TMP1, TMP1, TMP4);
+    ARMEmitter::ForwardLabel l_RetHit;
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_RetHit);
+    if (UseCallRetEpoch) {
+      dmb(ARMEmitter::BarrierScope::ISHLD);
+    }
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    add(TMP1, TMP1, TMP2);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+    sub(TMP1, TMP1, TMP4);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_RetHit);
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+    str(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    (void)Bind(&l_RetHit);
+    ret(TMP2);
+  };
+
+  auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
+  CodeData.EntryPoints.emplace(EntryAddr, BlockStartHostCode);
+  DebugData->GuestOpcodes.push_back({0, BlockStartHostCode - CodeData.BlockBegin});
+
+  // Keep InlineJITBlockHeader valid for faults (e.g. null/bad pointer in CS) and async suspend reconstruction.
+  adr_OrRestart(TMP1, &HeaderLabel);
+  str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
+
+  switch (Info.Kind) {
+  case K::KeepFPCRJump:
+    EmitSlowEC();
+    break;
+
+  case K::GetCurrentThreadId:
+    ldr(RAX.W(), TEB, 0x48);
+    EmitFastReturn();
+    break;
+
+  case K::GetCurrentProcessId:
+    ldr(RAX.W(), TEB, 0x40);
+    EmitFastReturn();
+    break;
+
+  case K::GetCurrentProcess:
+    movn(ARMEmitter::Size::i64Bit, RAX, 0);
+    EmitFastReturn();
+    break;
+
+  case K::GetCurrentThread:
+    movn(ARMEmitter::Size::i64Bit, RAX, 1);
+    EmitFastReturn();
+    break;
+
+  case K::GetProcessHeap:
+    ldr(RAX.X(), TEB, 0x60);
+    ldr(RAX.X(), RAX, 0x30);
+    EmitFastReturn();
+    break;
+
+  case K::RtlGetLastWin32Error:
+    ldr(RAX.W(), TEB, 0x68);
+    EmitFastReturn();
+    break;
+
+  case K::RtlSetLastWin32Error:
+    str(RCX.W(), TEB, 0x68);
+    EmitFastReturn();
+    break;
+
+  case K::TlsGetValue: {
+    ARMEmitter::ForwardLabel l_Slow;
+    cmp(ARMEmitter::Size::i32Bit, RCX, 64);
+    (void)b(ARMEmitter::Condition::CC_HS, &l_Slow);
+    str(ARMEmitter::WReg::zr, TEB, 0x68);
+    add(ARMEmitter::Size::i64Bit, TMP1, TEB, 1, true);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x480);
+    ldr(RAX.X(), ARMEmitter::ExtendedMemOperand(TMP1, RCX.X(), ARMEmitter::ExtendedType::UXTW, 3));
+    EmitFastReturn();
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::TlsSetValue: {
+    ARMEmitter::ForwardLabel l_Slow;
+    cmp(ARMEmitter::Size::i32Bit, RCX, 64);
+    (void)b(ARMEmitter::Condition::CC_HS, &l_Slow);
+    add(ARMEmitter::Size::i64Bit, TMP1, TEB, 1, true);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x480);
+    str(RDX.X(), ARMEmitter::ExtendedMemOperand(TMP1, RCX.X(), ARMEmitter::ExtendedType::UXTW, 3));
+    movz(ARMEmitter::Size::i32Bit, RAX, 1);
+    EmitFastReturn();
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::RtlEnterCriticalSection:
+  case K::RtlTryEnterCriticalSection: {
+    const bool IsTry = Info.Kind == K::RtlTryEnterCriticalSection;
+    ARMEmitter::ForwardLabel l_CheckRec, l_Slow, l_TryFail;
+    ARMEmitter::BackwardLabel l_Done;
+    tst(ARMEmitter::Size::i64Bit, RCX, 7);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    movn(ARMEmitter::Size::i32Bit, TMP1, 0); // expected = -1
+    movz(ARMEmitter::Size::i32Bit, TMP2, 0); // desired = 0
+    add(ARMEmitter::Size::i64Bit, TMP3, RCX, 8);
+    CasAcquire(TMP1.W(), TMP2.W(), TMP3); // Acquire CAS on LockCount
+    cmn(ARMEmitter::Size::i32Bit, TMP1, 1);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_CheckRec);
+    ldr(TMP1.W(), TEB, 0x48);
+    movz(ARMEmitter::Size::i32Bit, TMP2, 1);
+    str(TMP2.W(), RCX, 0xc);
+    str(TMP1, RCX, 0x10);
+    movz(ARMEmitter::Size::i32Bit, RAX, IsTry ? 1 : 0);
+    (void)Bind(&l_Done);
+    EmitFastReturn();
+
+    (void)Bind(&l_CheckRec);
+    ldr(TMP1.W(), TEB, 0x48);
+    ldr(TMP2, RCX, 0x10);
+    cmp(ARMEmitter::Size::i64Bit, TMP2, TMP1);
+    (void)b(ARMEmitter::Condition::CC_NE, IsTry ? &l_TryFail : &l_Slow);
+    movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+    ldadd(TMP1.W(), ARMEmitter::WReg::zr, TMP3);
+    ldr(TMP1.W(), RCX, 0xc);
+    add(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+    str(TMP1.W(), RCX, 0xc);
+    movz(ARMEmitter::Size::i32Bit, RAX, IsTry ? 1 : 0);
+    (void)b(&l_Done);
+
+    if (IsTry) {
+      (void)Bind(&l_TryFail);
+      movz(ARMEmitter::Size::i32Bit, RAX, 0);
+      (void)b(&l_Done);
+    }
+
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::RtlLeaveCriticalSection: {
+    ARMEmitter::ForwardLabel l_NotOne, l_RestoreSlow, l_Slow;
+    ARMEmitter::BackwardLabel l_Done;
+    tst(ARMEmitter::Size::i64Bit, RCX, 7);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    ldr(TMP1.W(), RCX, 0xc);
+    cmp(ARMEmitter::Size::i32Bit, TMP1, 1);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_NotOne);
+    ldr(TMP4, RCX, 0x10); // Save OwningThread in case of waiter
+    str(ARMEmitter::WReg::zr, RCX, 0xc);
+    str(ARMEmitter::XReg::zr, RCX, 0x10);
+    movz(ARMEmitter::Size::i32Bit, TMP1, 0);  // expected = 0
+    movn(ARMEmitter::Size::i32Bit, TMP2, 0);  // desired = -1
+    add(ARMEmitter::Size::i64Bit, TMP3, RCX, 8);
+    CasRelease(TMP1.W(), TMP2.W(), TMP3); // Release CAS on LockCount
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &l_RestoreSlow);
+    movz(ARMEmitter::Size::i32Bit, RAX, 0);
+    (void)Bind(&l_Done);
+    EmitFastReturn();
+
+    (void)Bind(&l_NotOne);
+    (void)b(ARMEmitter::Condition::CC_LT, &l_Slow);
+    sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+    str(TMP1.W(), RCX, 0xc);
+    movn(ARMEmitter::Size::i32Bit, TMP2, 0); // -1
+    add(ARMEmitter::Size::i64Bit, TMP3, RCX, 8);
+    ldadd(TMP2.W(), ARMEmitter::WReg::zr, TMP3);
+    movz(ARMEmitter::Size::i32Bit, RAX, 0);
+    (void)b(&l_Done);
+
+    (void)Bind(&l_RestoreSlow);
+    movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+    str(TMP4, RCX, 0x10);
+    str(TMP1.W(), RCX, 0xc);
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::RtlAcquireSRWLockExclusive:
+  case K::RtlTryAcquireSRWLockExclusive: {
+    const bool IsTry = Info.Kind == K::RtlTryAcquireSRWLockExclusive;
+    ARMEmitter::ForwardLabel l_Slow;
+    tst(ARMEmitter::Size::i64Bit, RCX, 3);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    movz(ARMEmitter::Size::i32Bit, TMP1, 0);
+    movz(ARMEmitter::Size::i32Bit, TMP2, 1);
+    movk(ARMEmitter::Size::i32Bit, TMP2, 1, 16); // 0x10001
+    CasAcquire(TMP1.W(), TMP2.W(), RCX);
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &l_Slow);
+    if (IsTry) {
+      movz(ARMEmitter::Size::i32Bit, RAX, 1);
+    }
+    EmitFastReturn();
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::RtlAcquireSRWLockShared: {
+    ARMEmitter::ForwardLabel l_Slow;
+    ARMEmitter::BackwardLabel l_Loop;
+    tst(ARMEmitter::Size::i64Bit, RCX, 3);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    (void)Bind(&l_Loop);
+    ldr(TMP1.W(), RCX, 0);
+    tst(ARMEmitter::Size::i32Bit, TMP1, 0xffff);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    add(ARMEmitter::Size::i32Bit, TMP2, TMP1, 16, true); // + 0x10000
+    mov(ARMEmitter::Size::i32Bit, TMP3, TMP1);
+    CasAcquire(TMP3.W(), TMP2.W(), RCX);
+    cmp(ARMEmitter::Size::i32Bit, TMP3, TMP1);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Loop);
+    EmitFastReturn();
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::RtlReleaseSRWLockShared: {
+    ARMEmitter::ForwardLabel l_Slow;
+    ARMEmitter::BackwardLabel l_Loop;
+    tst(ARMEmitter::Size::i64Bit, RCX, 3);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    (void)Bind(&l_Loop);
+    ldr(TMP1.W(), RCX, 0);
+    tst(ARMEmitter::Size::i32Bit, TMP1, 0xffff);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    cmp(ARMEmitter::Size::i32Bit, TMP1, 16, true); // < 0x10000
+    (void)b(ARMEmitter::Condition::CC_LO, &l_Slow);
+    sub(ARMEmitter::Size::i32Bit, TMP2, TMP1, 16, true); // - 0x10000
+    mov(ARMEmitter::Size::i32Bit, TMP3, TMP1);
+    CasRelease(TMP3.W(), TMP2.W(), RCX);
+    cmp(ARMEmitter::Size::i32Bit, TMP3, TMP1);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Loop);
+    EmitFastReturn();
+    (void)Bind(&l_Slow);
+    EmitSlowEC();
+    break;
+  }
+
+  case K::RtlQueryPerformanceCounter: {
+    if (CTX->HostFeatures.SupportsECV) {
+      mrs(TMP1, ARMEmitter::SystemRegister::CNTVCTSS_EL0);
+    } else {
+      isb();
+      mrs(TMP1, ARMEmitter::SystemRegister::CNTVCT_EL0);
+    }
+    add(ARMEmitter::Size::i64Bit, TMP2, TMP1, TMP1, ARMEmitter::ShiftType::LSL, 2); // * 5
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP3, 0xaaaaaaaaaaaaaaabULL);
+    umulh(TMP2, TMP2, TMP3);
+    lsr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 3); // / 12
+    str(TMP2, RCX, 0);
+    movz(ARMEmitter::Size::i32Bit, RAX, 1);
+    EmitFastReturn();
+    break;
+  }
+
+  default:
+    return false;
+  }
+
+  DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+                                  static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
+  return true;
+}
+#endif
 
 
 CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
@@ -970,7 +1298,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+#ifdef _WIN32
+  PendingSuspendTraps.clear();
+#endif
+  DebugData->GuestOpcodes.clear();
+  DebugData->Subblocks.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+  CallReturnTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
   CodeData.EntryPoints.clear();
@@ -1026,6 +1360,28 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingTargetLabel = nullptr;
   PendingCallReturnTargetLabel = nullptr;
 
+#ifdef ARCHITECTURE_arm64ec
+  const bool EmittedDirectStub =
+    !SingleInst && !CheckTF && !DebugWatchActive && !ThreadState->DebugBreakpoints.Active() && EmitDirectNativeStub(JITCodeHeaderLabel, Entry);
+#else
+  constexpr bool EmittedDirectStub = false;
+#endif
+
+  bool IsPureLeafBlock = false;
+  if (!EmittedDirectStub && !DebugWatchActive && !ThreadState->DebugBreakpoints.Active() && !CheckTF && !SingleInst &&
+      IR->GetHeader()->BlockCount == 1) {
+    auto [FirstBlock, FirstHeader] = *IR->GetBlocks().begin();
+    auto FirstBlockOp = FirstHeader->C<FEXCore::IR::IROp_CodeBlock>();
+    auto LastIt = IR->at(FirstBlockOp->Last);
+    --LastIt;
+    auto [ExitNode, ExitOp] = LastIt();
+    if (ExitOp->Op == FEXCore::IR::OP_EXITFUNCTION &&
+        ExitOp->C<FEXCore::IR::IROp_ExitFunction>()->Hint == FEXCore::IR::BranchHint::Return) {
+      IsPureLeafBlock = true;
+    }
+  }
+
+  if (!EmittedDirectStub)
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -1049,21 +1405,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       if (BlockIROp->EntryPoint) {
         uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
 
-        const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
+        auto* const ReturnTarget = &CallReturnTargets[BlockIROp->ID];
         if (PendingTargetLabel) {
           // If there is a fallthrough branch to this block, skip over the entrypoint code.
           b_OrRestart(Target);
-        } else if (PendingCallReturnTargetLabel && PendingCallReturnTargetLabel != &IsReturnTarget->second) {
+        } else if (PendingCallReturnTargetLabel && PendingCallReturnTargetLabel != ReturnTarget) {
           // If we just emitted a call, but the block we're now emitting is not the return block so don't fallthrough.
           b_OrRestart(PendingCallReturnTargetLabel);
         }
         PendingCallReturnTargetLabel = nullptr;
 
-        BindOrRestart(&IsReturnTarget->second);
+        BindOrRestart(ReturnTarget);
         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 
-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
+        EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !IsPureLeafBlock);
       }
 
       if (PendingCallReturnTargetLabel) {
@@ -1101,6 +1457,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     b_OrRestart(PendingTargetLabel);
   }
   PendingTargetLabel = nullptr;
+
+#ifdef _WIN32
+  for (auto& Trap : PendingSuspendTraps) {
+    BindOrRestart(&Trap.Label);
+    DebugData->GuestOpcodes.push_back({Trap.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+    brk(0xCAFE);
+  }
+#endif
 
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {

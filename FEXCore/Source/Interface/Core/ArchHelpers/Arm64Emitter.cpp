@@ -635,13 +635,10 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
 }
 
 void Arm64Emitter::HbLoadCallRetEpoch(ARMEmitter::Register Dst) {
-  static_assert(offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch) < 4096);
-  add(ARMEmitter::Size::i64Bit, Dst, STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
-  if (EmitterCTX->HostFeatures.SupportsRCPC) {
-    ldapr(Dst.X(), Dst);
-  } else {
-    ldar(Dst.X(), Dst);
-  }
+  // Plain 1-instruction load on the hot CALL/RET paths. Callers on the cold RET/EnterEC mismatch path emit
+  // dmb ishld before touching L1/shared caches so an epoch bump's release ordering is still observed there.
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch) < 32768);
+  ldr(Dst.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, CallRetEpoch));
 }
 
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {

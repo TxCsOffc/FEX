@@ -1656,9 +1656,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     bool Pausing = false;
     fextl::vector<DecodedBlocks>::iterator BlockIt;
     if (!Paused || BlockResume == -1) {
-      auto BlockDecodeIt = BlocksToDecode.begin();
-      uint64_t RIPToDecode = *BlockDecodeIt;
-      BlocksToDecode.erase(BlockDecodeIt);
+      uint64_t RIPToDecode = BlocksToDecode.pop_min();
       VisitedBlocks.emplace(RIPToDecode);
 
       auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
@@ -1668,8 +1666,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       NextBlockStartAddress = ~0ULL;
       if (!BlocksToDecode.empty()) {
-        // We just erased the lowest, the front is then the second lowest
-        NextBlockStartAddress = *BlocksToDecode.begin();
+        // We just popped the lowest, the new min is the second lowest
+        NextBlockStartAddress = BlocksToDecode.peek_min();
       }
       if (BlockSuccIt != BlockInfo.Blocks.end() && BlockSuccIt->Entry < NextBlockStartAddress) {
         NextBlockStartAddress = BlockSuccIt->Entry;
@@ -1734,29 +1732,51 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       // fall-through exit lets CompileBlock's fast #UD path raise the guest exception without a translation. Decoded
       // into a block it is a brk that takes a host trap. Copy protections put one at every protected site.
       if (BlockIt->NumInstructions && BlockInfo.Is64BitMode && CTX->FastLegacyUDEnabled()) {
-        const auto IsLegacyUD = [](uint8_t Byte) {
-          switch (Byte) {
-          case 0x06: case 0x07: case 0x0E:
-          case 0x16: case 0x17: case 0x1E: case 0x1F:
-          case 0x27: case 0x2F: case 0x37: case 0x3F:
-          case 0x60: case 0x61:
-            return true;
-          default:
-            return false;
+        // 0 = normal opcode, 1 = prefix, 2 = legacy #UD opcode in 64-bit mode
+        static constexpr std::array<uint8_t, 256> LegacyUDClass = [] {
+          std::array<uint8_t, 256> T {};
+          for (uint8_t b = 0x40; b <= 0x4F; ++b) {
+            T[b] = 1;
           }
-        };
+          for (uint8_t b : {0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3}) {
+            T[b] = 1;
+          }
+          for (uint8_t b : {0x06, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, 0x27, 0x2F, 0x37, 0x3F, 0x60, 0x61}) {
+            T[b] = 2;
+          }
+          return T;
+        }();
         bool EndsBeforeUD = false;
-        for (uint8_t Offset = 0; Offset < 15; ++Offset) {
-          const auto Byte = PeekByte(Offset);
-          if (!Byte) {
+        const bool FastInRange = OpAddress >= ExecutableRangeBase && OpMaxAddress <= ExecutableRangeEnd;
+        if (FastInRange) {
+          const uint8_t* Ptr = InstStream.AdjustedInstStream;
+          uint8_t Cls = LegacyUDClass[Ptr[0]];
+          if (Cls != 0) [[unlikely]] {
+            if (Cls == 2) {
+              EndsBeforeUD = true;
+            } else if (CTX->FastPrefixUDEnabled()) {
+              for (uint8_t Offset = 1; Offset < 15; ++Offset) {
+                Cls = LegacyUDClass[Ptr[Offset]];
+                if (Cls != 1) {
+                  EndsBeforeUD = (Cls == 2);
+                  break;
+                }
+              }
+            }
+          }
+        } else {
+          for (uint8_t Offset = 0; Offset < 15; ++Offset) {
+            const auto Byte = PeekByte(Offset);
+            if (!Byte) {
+              break;
+            }
+            const uint8_t Cls = LegacyUDClass[*Byte];
+            if (Cls == 1) {
+              continue;
+            }
+            EndsBeforeUD = (Cls == 2) && (Offset == 0 || CTX->FastPrefixUDEnabled());
             break;
           }
-          if ((*Byte >= 0x40 && *Byte <= 0x4F) || *Byte == 0x26 || *Byte == 0x2E || *Byte == 0x36 || *Byte == 0x3E ||
-              *Byte == 0x64 || *Byte == 0x65 || *Byte == 0x66 || *Byte == 0x67 || *Byte == 0xF0 || *Byte == 0xF2 || *Byte == 0xF3) {
-            continue;
-          }
-          EndsBeforeUD = IsLegacyUD(*Byte) && (Offset == 0 || CTX->FastPrefixUDEnabled());
-          break;
         }
         if (EndsBeforeUD) {
           break;
@@ -1766,7 +1786,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       LastFieldReadSize = 0;
       const uint8_t* InstBytes = InstStream.AdjustedInstStream;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
-      if (DecodeInst->InstSize) {
+      if (DecodeInst->InstSize && ExecutableRangeWritable) {
         if (!DecodedCode.empty() && DecodedCode.back().first + DecodedCode.back().second == InstBytes) {
           DecodedCode.back().second += DecodeInst->InstSize;
         } else {
@@ -1881,7 +1901,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     if (EraseBlock) {
       BlockInfo.Blocks.erase(BlockIt);
     } else {
-      BlocksToDecode.merge(CurrentBlockTargets);
+      BlocksToDecode.merge_from(CurrentBlockTargets);
     }
 
     CurrentBlockTargets.clear();
@@ -1973,7 +1993,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
 
   EntryPoint = PC;
-  BlockInfo.EntryPoints = {PC};
+  BlockInfo.EntryPoints.reset_single(PC);
   UseKnownBlocks = KnownBlocks::Enabled() && CTX->Config.Multiblock && MaxInst != 1 && BlockInfo.Is64BitMode &&
                    !CTX->GetCodeCache().IsGeneratingCache && !CTX->DiskCache.IsReadingDiskCache() && !CTX->DiskCache.IsWritingDiskCache();
   EntryKnown = UseKnownBlocks && KnownBlocks::Find(PC) != 0;
@@ -1997,11 +2017,11 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   DecodedMaxAddress = EntryPoint;
 
   // Entry is a jump target
-  BlocksToDecode = {PC};
+  BlocksToDecode.reset_single(PC);
 
   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
 
-  BlockInfo.CodePages = {CurrentCodePage};
+  BlockInfo.CodePages.reset_single(CurrentCodePage);
 
   EntryBlock = true;
   FinalInstruction = false;

@@ -42,8 +42,106 @@ static struct {
 static auto& Table = Shared.Functions;
 static Entry Collided[32]; // Functions whose slot was taken: direct jumps to them still find their action here
 static std::atomic<size_t> CollidedCount;
+
+struct ThunkEntry {
+  uint64_t ThunkAddr;
+  uint64_t SlowTarget;
+  FEXCore::HLE::HbNativeStubKind Kind;
+};
+static ThunkEntry ThunkTable[1 << TABLE_BITS];
+static ThunkEntry ThunkCollided[64];
+static std::atomic<size_t> ThunkCollidedCount;
+
 static uint8_t* StubPage;
 static int Mode;
+
+static constexpr uint8_t WineThunkPattern[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9};
+
+static FEXCore::HLE::HbNativeStubKind StubKindByIndex(size_t Index) {
+  using K = FEXCore::HLE::HbNativeStubKind;
+  static constexpr K Kinds[] = {
+    K::GetCurrentThreadId,
+    K::GetCurrentProcessId,
+    K::GetCurrentProcess,
+    K::GetCurrentThread,
+    K::GetProcessHeap,
+    K::RtlGetLastWin32Error,
+    K::RtlSetLastWin32Error,
+    K::TlsGetValue,
+    K::TlsSetValue,
+    K::RtlEnterCriticalSection,
+    K::RtlTryEnterCriticalSection,
+    K::RtlLeaveCriticalSection,
+    K::RtlAcquireSRWLockExclusive,
+    K::RtlTryAcquireSRWLockExclusive,
+    K::RtlAcquireSRWLockShared,
+    K::RtlReleaseSRWLockShared,
+    K::RtlQueryPerformanceCounter,
+  };
+  static_assert(std::size(Kinds) == std::size(HbStubs));
+  return Index < std::size(Kinds) ? Kinds[Index] : K::None;
+}
+
+static void AddThunk(uint64_t ThunkAddr, uint64_t SlowTarget, FEXCore::HLE::HbNativeStubKind Kind) {
+  auto& E = ThunkTable[(ThunkAddr >> 2) & ((1 << TABLE_BITS) - 1)];
+  if (E.ThunkAddr == ThunkAddr) {
+    return;
+  }
+  if (E.ThunkAddr) {
+    if (const size_t Count = ThunkCollidedCount.load(); Count < std::size(ThunkCollided)) {
+      ThunkCollided[Count] = {ThunkAddr, SlowTarget, Kind};
+      ThunkCollidedCount.store(Count + 1, std::memory_order_release);
+    }
+    return;
+  }
+  E.SlowTarget = SlowTarget;
+  E.Kind = Kind;
+  __atomic_store_n(&E.ThunkAddr, ThunkAddr, __ATOMIC_RELEASE);
+}
+
+static FEXCore::HLE::HbNativeStubInfo LookupDirectStub(uint64_t Entry) {
+  using K = FEXCore::HLE::HbNativeStubKind;
+  if (!Mode) {
+    return {};
+  }
+  if (StubPage && Entry - reinterpret_cast<uint64_t>(StubPage) < sizeof(HbStubCode)) {
+    const uint32_t Off = static_cast<uint32_t>(Entry - reinterpret_cast<uint64_t>(StubPage));
+    const auto* Slots = reinterpret_cast<const std::atomic<uint64_t>*>(StubPage + FEXCore::Utils::FEX_PAGE_SIZE);
+    for (size_t i = 0; i < std::size(HbStubs); ++i) {
+      if (HbStubs[i].Offset == Off) {
+        return {StubKindByIndex(i), Slots[i].load(std::memory_order_acquire)};
+      }
+    }
+    return {};
+  }
+  const ThunkEntry* Found = nullptr;
+  const auto& E = ThunkTable[(Entry >> 2) & ((1 << TABLE_BITS) - 1)];
+  if (__atomic_load_n(&E.ThunkAddr, __ATOMIC_ACQUIRE) == Entry) {
+    Found = &E;
+  } else {
+    for (size_t i = 0, Count = ThunkCollidedCount.load(std::memory_order_acquire); i < Count; ++i) {
+      if (ThunkCollided[i].ThunkAddr == Entry) {
+        Found = &ThunkCollided[i];
+        break;
+      }
+    }
+  }
+  if (!Found) {
+    return {};
+  }
+  // Re-verify live thunk bytes so any runtime hook written over the export compiles as normal x64 code.
+  const auto* Thunk = reinterpret_cast<const uint8_t*>(Entry);
+  if (memcmp(Thunk, WineThunkPattern, sizeof(WineThunkPattern)) != 0) {
+    return {};
+  }
+  int32_t Offset;
+  memcpy(&Offset, Thunk + sizeof(WineThunkPattern), sizeof(Offset));
+  const uint64_t Target = Entry + sizeof(WineThunkPattern) + sizeof(Offset) + Offset;
+  if (Target != Found->SlowTarget) {
+    return {};
+  }
+  return {Found->Kind, Found->SlowTarget};
+}
 
 static constexpr const char* KeepFPCR[] = {
   // ntdll
@@ -240,7 +338,7 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
   const auto* Functions = reinterpret_cast<const uint32_t*>(Image + Exports->AddressOfFunctions);
 
   // The ARM64EC function behind an export: the target of the jump that ends its x64 thunk
-  const auto Resolve = [&](const char* Function) -> uint64_t {
+  const auto Resolve = [&](const char* Function, uint64_t* OutThunk = nullptr) -> uint64_t {
     size_t Low = 0, High = Exports->NumberOfNames;
     while (Low < High) {
       const size_t Middle = (Low + High) / 2;
@@ -248,14 +346,19 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
       if (!Order) {
         const uint32_t RVA = Functions[Ordinals[Middle]];
         const uint8_t* Thunk = Image + RVA;
-        static constexpr uint8_t Pattern[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9};
-        if (RVA - Dir.VirtualAddress < Dir.Size || memcmp(Thunk, Pattern, sizeof(Pattern))) {
+        if (RVA - Dir.VirtualAddress < Dir.Size || memcmp(Thunk, WineThunkPattern, sizeof(WineThunkPattern))) {
           return 0; // Forwarded, or not a thunk into this module
         }
         int32_t Offset;
-        memcpy(&Offset, Thunk + sizeof(Pattern), sizeof(Offset));
-        const uint64_t Target = Base + RVA + sizeof(Pattern) + sizeof(Offset) + Offset;
-        return Target - Base < Nt->OptionalHeader.SizeOfImage && RtlIsEcCode(Target) ? Target : 0;
+        memcpy(&Offset, Thunk + sizeof(WineThunkPattern), sizeof(Offset));
+        const uint64_t Target = Base + RVA + sizeof(WineThunkPattern) + sizeof(Offset) + Offset;
+        if (Target - Base < Nt->OptionalHeader.SizeOfImage && RtlIsEcCode(Target)) {
+          if (OutThunk) {
+            *OutThunk = Base + RVA;
+          }
+          return Target;
+        }
+        return 0;
       }
       Order < 0 ? Low = Middle + 1 : High = Middle;
     }
@@ -270,10 +373,14 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
         continue;
       }
       const auto AddStub = [&](const char* Function) {
-        if (const uint64_t Target = Resolve(Function)) {
+        uint64_t ThunkAddr = 0;
+        if (const uint64_t Target = Resolve(Function, &ThunkAddr)) {
           uint64_t Empty {};
           Slots[i].compare_exchange_strong(Empty, Target);
           Add(Target, reinterpret_cast<uint64_t>(StubPage) + HbStubs[i].Offset);
+          if (ThunkAddr) {
+            AddThunk(ThunkAddr, Target, StubKindByIndex(i));
+          }
         }
       };
       AddStub(HbStubs[i].Name);
@@ -285,9 +392,13 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
     }
   }
   for (const char* Function : KeepFPCR) {
-    if (const uint64_t Target = Resolve(Function)) {
+    uint64_t ThunkAddr = 0;
+    if (const uint64_t Target = Resolve(Function, &ThunkAddr)) {
       if (!Find(Target)) {
         Add(Target, ACTION_KEEP_FPCR);
+        if (ThunkAddr) {
+          AddThunk(ThunkAddr, Target, FEXCore::HLE::HbNativeStubKind::KeepFPCRJump);
+        }
       }
     }
   }
@@ -307,6 +418,16 @@ static void HandleImageUnmap(uint64_t Base, uint64_t Size) {
   for (size_t i = 0, Count = CollidedCount.load(); i < Count; ++i) {
     if (Collided[i].Target - Base < Size) {
       Collided[i].Target = 0;
+    }
+  }
+  for (auto& E : ThunkTable) {
+    if (E.ThunkAddr && E.ThunkAddr - Base < Size) {
+      __atomic_store_n(&E.ThunkAddr, 0, __ATOMIC_RELEASE);
+    }
+  }
+  for (size_t i = 0, Count = ThunkCollidedCount.load(); i < Count; ++i) {
+    if (ThunkCollided[i].ThunkAddr - Base < Size) {
+      ThunkCollided[i].ThunkAddr = 0;
     }
   }
 }

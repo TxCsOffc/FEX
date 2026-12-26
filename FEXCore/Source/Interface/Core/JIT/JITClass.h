@@ -140,7 +140,7 @@ private:
     return &JumpTargets[Block->ID];
   }
 
-  fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+  fextl::vector<ARMEmitter::BiDirectionalLabel> CallReturnTargets;
 
   struct PendingJumpThunk {
     uint64_t CallerAddress;
@@ -150,6 +150,14 @@ private:
     uint8_t PatchSiteSize = 0;
   };
   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+
+#ifdef _WIN32
+  struct PendingSuspendTrap {
+    ARMEmitter::ForwardLabel Label;
+    uint64_t GuestEntryOffset;
+  };
+  fextl::vector<PendingSuspendTrap> PendingSuspendTraps;
+#endif
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
@@ -727,7 +735,11 @@ private:
 
   void EmitSuspendInterruptCheck();
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool EmitSuspendCheck = true);
+
+#ifdef ARCHITECTURE_arm64ec
+  bool EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, uint64_t Entry);
+#endif
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 

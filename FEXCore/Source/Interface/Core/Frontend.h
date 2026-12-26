@@ -56,12 +56,98 @@ public:
     fextl::vector<DataMask> DataMasks;
   };
 
+  // Reusable flat sorted set backed by a vector (zero per-node heap allocations for small block sets).
+  struct FlatSortedSet final {
+    fextl::vector<uint64_t> Data;
+
+    auto begin() {
+      return Data.begin();
+    }
+    auto end() {
+      return Data.end();
+    }
+    auto begin() const {
+      return Data.begin();
+    }
+    auto end() const {
+      return Data.end();
+    }
+    size_t size() const {
+      return Data.size();
+    }
+    bool empty() const {
+      return Data.empty();
+    }
+    void clear() {
+      Data.clear();
+    }
+    void reset_single(uint64_t V) {
+      Data.clear();
+      Data.push_back(V);
+    }
+    void insert(uint64_t V) {
+      if (Data.empty() || V > Data.back()) {
+        Data.push_back(V);
+        return;
+      }
+      auto It = std::lower_bound(Data.begin(), Data.end(), V);
+      if (It == Data.end() || *It != V) {
+        Data.insert(It, V);
+      }
+    }
+    void emplace(uint64_t V) {
+      insert(V);
+    }
+    bool contains(uint64_t V) const {
+      return std::binary_search(Data.begin(), Data.end(), V);
+    }
+  };
+
+  // Descending-sorted vector for O(1) pop_min / peek_min of BlocksToDecode.
+  struct FlatMinSet final {
+    fextl::vector<uint64_t> Data;
+
+    bool empty() const {
+      return Data.empty();
+    }
+    void clear() {
+      Data.clear();
+    }
+    void reset_single(uint64_t V) {
+      Data.clear();
+      Data.push_back(V);
+    }
+    uint64_t peek_min() const {
+      return Data.back();
+    }
+    uint64_t pop_min() {
+      const uint64_t V = Data.back();
+      Data.pop_back();
+      return V;
+    }
+    void insert(uint64_t V) {
+      if (Data.empty() || V < Data.back()) {
+        Data.push_back(V);
+        return;
+      }
+      auto It = std::lower_bound(Data.begin(), Data.end(), V, std::greater<uint64_t> {});
+      if (It == Data.end() || *It != V) {
+        Data.insert(It, V);
+      }
+    }
+    void merge_from(const FlatSortedSet& Other) {
+      for (uint64_t V : Other) {
+        insert(V);
+      }
+    }
+  };
+
   struct DecodedBlockInformation final {
     uint64_t TotalInstructionCount;
     bool Is64BitMode {};
     fextl::vector<DecodedBlocks> Blocks;
-    fextl::set<uint64_t> EntryPoints;
-    fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
+    FlatSortedSet EntryPoints;
+    FlatSortedSet CodePages; // Start addresses of all pages touching the block
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
@@ -234,9 +320,9 @@ private:
   uint64_t NextBlockStartAddress {~0ULL};
 
   DecodedBlockInformation BlockInfo;
-  fextl::set<uint64_t> CurrentBlockTargets;
-  fextl::set<uint64_t> BlocksToDecode;
-  fextl::set<uint64_t> VisitedBlocks;
+  FlatSortedSet CurrentBlockTargets;
+  FlatMinSet BlocksToDecode;
+  FlatSortedSet VisitedBlocks;
   fextl::set<uint64_t>* ExternalBranches {nullptr};
 
   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};

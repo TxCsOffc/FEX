@@ -15,7 +15,6 @@ $end_info$
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/Profiler.h>
-#include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/vector.h>
 
 // Flag bit flags
@@ -97,27 +96,119 @@ private:
 };
 
 struct BlockInfo {
-  fextl::vector<uint32_t> Predecessors;
-  Ref Node;
-  uint8_t Flags;
-  bool InWorklist;
+  static constexpr uint32_t INLINE_PREDS = 4;
+  uint32_t InlinePreds[INLINE_PREDS];
+  uint32_t PredCount {};
+  fextl::vector<uint32_t> ExtraPreds;
+  Ref Node {};
+  uint8_t Flags {FLAG_ALL};
+  bool InWorklist {};
+
+  void Reset() {
+    PredCount = 0;
+    ExtraPreds.clear();
+    Node = nullptr;
+    Flags = FLAG_ALL;
+    InWorklist = false;
+  }
+
+  void AddPred(uint32_t Pred) {
+    if (PredCount < INLINE_PREDS) {
+      InlinePreds[PredCount++] = Pred;
+    } else {
+      ExtraPreds.push_back(Pred);
+    }
+  }
+
+  bool EmptyPreds() const {
+    return PredCount == 0;
+  }
+
+  template<typename Fn>
+  void ForEachPred(Fn&& F) const {
+    for (uint32_t i = 0; i < PredCount; ++i) {
+      F(InlinePreds[i]);
+    }
+    for (uint32_t Pred : ExtraPreds) {
+      F(Pred);
+    }
+  }
+};
+
+struct RingWorklist {
+  fextl::vector<uint32_t> Buf;
+  uint32_t Head {};
+  uint32_t Tail {};
+  uint32_t Count {};
+  uint32_t Mask {};
+
+  void Reset(uint32_t MinCapacity) {
+    uint32_t Cap = 16;
+    while (Cap < MinCapacity) {
+      Cap <<= 1;
+    }
+    if (Buf.size() < Cap) {
+      Buf.resize(Cap);
+    }
+    Mask = static_cast<uint32_t>(Buf.size()) - 1;
+    Head = Tail = Count = 0;
+  }
+
+  bool empty() const {
+    return Count == 0;
+  }
+
+  void push_back(uint32_t V) {
+    if (Count == Buf.size()) {
+      Grow();
+    }
+    Buf[Tail] = V;
+    Tail = (Tail + 1) & Mask;
+    ++Count;
+  }
+
+  void push_front(uint32_t V) {
+    if (Count == Buf.size()) {
+      Grow();
+    }
+    Head = (Head - 1) & Mask;
+    Buf[Head] = V;
+    ++Count;
+  }
+
+  uint32_t pop_back() {
+    Tail = (Tail - 1) & Mask;
+    --Count;
+    return Buf[Tail];
+  }
+
+private:
+  void Grow() {
+    const uint32_t OldSize = static_cast<uint32_t>(Buf.size());
+    fextl::vector<uint32_t> Next(OldSize * 2);
+    for (uint32_t i = 0; i < Count; ++i) {
+      Next[i] = Buf[(Head + i) & Mask];
+    }
+    Buf = std::move(Next);
+    Head = 0;
+    Tail = Count;
+    Mask = static_cast<uint32_t>(Buf.size()) - 1;
+  }
 };
 
 struct ControlFlowGraph {
-  fextl::vector<BlockInfo> BlockMap;
+  fextl::vector<BlockInfo>& BlockMap;
   IRListView& IR;
 
-  void Init(fextl::deque<uint32_t>& Worklist, uint32_t BlockCount) {
-    BlockMap.resize(BlockCount);
-
+  void Init(RingWorklist& Worklist, uint32_t BlockCount) {
+    if (BlockMap.size() < BlockCount) {
+      BlockMap.resize(BlockCount);
+    }
+    Worklist.Reset(BlockCount);
     for (unsigned ID = 0; ID < BlockCount; ++ID) {
-      // Add the block with conservative flags and already in the worklist.
-      auto Info = BlockInfo {{}, nullptr, FLAG_ALL, true};
-
-      // Add some initial capacity
-      Info.Predecessors.reserve(2);
-
-      BlockMap[ID] = std::move(Info);
+      auto& Info = BlockMap[ID];
+      Info.Reset();
+      Info.InWorklist = true;
       Worklist.push_back(ID);
     }
   }
@@ -135,11 +226,10 @@ struct ControlFlowGraph {
   }
 
   void RecordEdge(uint32_t From, OrderedNodeWrapper To) {
-    auto Info = Get(To);
-    Info->Predecessors.push_back(From);
+    Get(To)->AddPred(From);
   }
 
-  void AddWorklist(fextl::deque<uint32_t>& Worklist, uint32_t Block) {
+  void AddWorklist(RingWorklist& Worklist, uint32_t Block) {
     auto Info = Get(Block);
     if (!Info->InWorklist) {
       Info->InWorklist = true;
@@ -153,6 +243,9 @@ public:
   void Run(IREmitter* IREmit) override;
 
 private:
+  fextl::vector<BlockInfo> BlockMapStorage;
+  RingWorklist WorklistStorage;
+
   FlagInfo Classify(IROp_Header* Node);
   unsigned FlagsForCondClassType(CondClass Cond);
   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
@@ -629,17 +722,15 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
 
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
     const auto ID = BlockHeader->C<IROp_CodeBlock>()->ID;
-    const auto& Predecessors = CFG.Get(ID)->Predecessors;
+    const auto* Info = CFG.Get(ID);
     bool Full = false;
 
-    if (Predecessors.empty()) {
+    if (Info->EmptyPreds()) {
       // Conservatively assume there was full parity before the start block
       Full = true;
     } else {
       // If any predecessor needs full parity at the end, we need full parity.
-      for (auto Pred : Predecessors) {
-        Full |= (CFG.Get(Pred)->Flags == FULL);
-      }
+      Info->ForEachPred([&](uint32_t Pred) { Full |= (CFG.Get(Pred)->Flags == FULL); });
     }
 
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
@@ -684,11 +775,26 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
 
   auto CurrentIR = IREmit->ViewIR();
-  fextl::deque<uint32_t> Worklist;
+  const uint32_t BlockCount = CurrentIR.GetHeader()->BlockCount;
 
-  // Initialize CFG
-  ControlFlowGraph CFG {.IR = CurrentIR};
-  CFG.Init(Worklist, CurrentIR.GetHeader()->BlockCount);
+  // Initialize reusable CFG
+  ControlFlowGraph CFG {.BlockMap = BlockMapStorage, .IR = CurrentIR};
+  if (BlockCount == 1) {
+    if (BlockMapStorage.empty()) {
+      BlockMapStorage.resize(1);
+    }
+    auto& Info = BlockMapStorage[0];
+    Info.Reset();
+    auto [BlockNode, BlockHeader] = *CurrentIR.GetBlocks().begin();
+    Info.Node = BlockNode;
+    ProcessBlock(IREmit, CurrentIR, BlockNode, CFG);
+    if (CurrentIR.GetHeader()->ReadsParity) {
+      OptimizeParity(IREmit, CurrentIR, CFG);
+    }
+    return;
+  }
+
+  CFG.Init(WorklistStorage, BlockCount);
 
   // Gather CFG
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -711,15 +817,13 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   // After processing a block, if we made progress, we must process its
   // predecessors to propagate globally. A block will be reprocessed only if
   // there is a loop backedge.
-  for (; !Worklist.empty(); Worklist.pop_back()) {
-    auto Block = Worklist.back();
+  while (!WorklistStorage.empty()) {
+    auto Block = WorklistStorage.pop_back();
     auto Info = CFG.Get(Block);
     Info->InWorklist = false;
 
     if (ProcessBlock(IREmit, CurrentIR, Info->Node, CFG)) {
-      for (auto Pred : Info->Predecessors) {
-        CFG.AddWorklist(Worklist, Pred);
-      }
+      Info->ForEachPred([&](uint32_t Pred) { CFG.AddWorklist(WorklistStorage, Pred); });
     }
   }
 

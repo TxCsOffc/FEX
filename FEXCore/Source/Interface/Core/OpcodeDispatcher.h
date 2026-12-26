@@ -1499,7 +1499,38 @@ private:
   // FEX convention for CF at the end of blocks: INVERTED.
   const bool CFInvertedABI {true};
 
-  fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
+  struct FlatJumpTargetMap final {
+    using Vec = fextl::vector<std::pair<uint64_t, JumpTargetInfo>>;
+    Vec Data;
+    Vec::iterator begin() {
+      return Data.begin();
+    }
+    Vec::iterator end() {
+      return Data.end();
+    }
+    void clear() {
+      Data.clear();
+    }
+    void reserve(size_t N) {
+      Data.reserve(N);
+    }
+    void try_emplace(uint64_t K, JumpTargetInfo V) {
+      if (Data.empty() || K > Data.back().first) {
+        Data.emplace_back(K, V);
+        return;
+      }
+      auto It = std::lower_bound(Data.begin(), Data.end(), K, [](const auto& A, uint64_t Key) { return A.first < Key; });
+      if (It == Data.end() || It->first != K) {
+        Data.emplace(It, K, V);
+      }
+    }
+    Vec::iterator find(uint64_t K) {
+      auto It = std::lower_bound(Data.begin(), Data.end(), K, [](const auto& A, uint64_t Key) { return A.first < Key; });
+      return (It != Data.end() && It->first == K) ? It : Data.end();
+    }
+  };
+
+  FlatJumpTargetMap JumpTargets;
   bool HandledLock {false};
   bool DecodeFailure {false};
   bool NeedsBlockEnd {false};

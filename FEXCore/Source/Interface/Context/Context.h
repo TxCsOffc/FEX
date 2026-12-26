@@ -645,6 +645,10 @@ public:
     UpdateAtomicTSOEmulationConfig();
   }
 
+  bool IsHardwareTSOSupported() const {
+    return SupportsHardwareTSO;
+  }
+
   bool AreMonoHacksActive() const {
     return Config.MonoHacks && MonoDetected;
   }

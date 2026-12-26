@@ -87,8 +87,9 @@ private:
   // Next-use distance relative to the block end of each source, last first.
   fextl::vector<uint32_t> SourcesNextUses;
 
-  // Sources that have been seen
-  fextl::vector<bool> Seen;
+  // Sources that have been seen (generation-stamped to avoid per-compile clearing/bit-packing)
+  fextl::vector<uint32_t> SeenGen;
+  uint32_t CurSeenGen {};
 
   // SourcesNextUses is read backwards, this tracks the index
   int64_t SourceIndex {};
@@ -572,7 +573,14 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   };
   Reset(PreferredReg);
   Reset(SSAToReg);
-  Seen.resize(IR->GetSSACount(), false);
+  if (++CurSeenGen == 0) {
+    memset(SeenGen.data(), 0, SeenGen.size() * sizeof(uint32_t));
+    CurSeenGen = 1;
+  }
+  if (SeenGen.size() < OldNodes) {
+    SeenGen.resize(OldNodes, 0);
+  }
+  const uint32_t Gen = CurSeenGen;
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     // Spilling is local, so reset this per-block
@@ -629,8 +637,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           const auto& Arg = IROp->Args[i];
           if (!Arg.IsInvalid()) {
             const uint32_t Index = Arg.ID().Value;
-            if (!Seen[Index]) {
-              Seen[Index] = true;
+            if (SeenGen[Index] != Gen) {
+              SeenGen[Index] = Gen;
               IROp->Args[i].SetKill();
             }
           }
@@ -771,9 +779,12 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     }
   }
 
-  SpillSlots.clear();
-  NextUses.clear();
-  Seen.clear();
+  if (!SpillSlots.empty()) {
+    SpillSlots.clear();
+  }
+  if (!NextUses.empty()) {
+    NextUses.clear();
+  }
 
   IR->GetHeader()->PostRA = true;
 }

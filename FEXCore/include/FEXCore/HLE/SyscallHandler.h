@@ -23,6 +23,33 @@ struct ExecutableRangeInfo {
   bool Writable;
 };
 
+enum class HbNativeStubKind : uint8_t {
+  None = 0,
+  KeepFPCRJump,
+  GetCurrentThreadId,
+  GetCurrentProcessId,
+  GetCurrentProcess,
+  GetCurrentThread,
+  GetProcessHeap,
+  RtlGetLastWin32Error,
+  RtlSetLastWin32Error,
+  TlsGetValue,
+  TlsSetValue,
+  RtlEnterCriticalSection,
+  RtlTryEnterCriticalSection,
+  RtlLeaveCriticalSection,
+  RtlAcquireSRWLockExclusive,
+  RtlTryAcquireSRWLockExclusive,
+  RtlAcquireSRWLockShared,
+  RtlReleaseSRWLockShared,
+  RtlQueryPerformanceCounter,
+};
+
+struct HbNativeStubInfo {
+  HbNativeStubKind Kind {HbNativeStubKind::None};
+  uint64_t SlowTarget {0};
+};
+
 class SyscallHandler;
 class SourcecodeResolver;
 
@@ -48,6 +75,10 @@ public:
   // Such x64 code: its jumps lead to the ARM64EC function it stands for
   virtual bool HbIsNativeCallStub(uint64_t RIP) {
     return false;
+  }
+  // Highball: direct hand-tuned ARM64 fast path for an unmodified Wine export thunk or HbNativeStub entry
+  virtual HbNativeStubInfo HbLookupDirectStub(uint64_t Entry) {
+    return {};
   }
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}

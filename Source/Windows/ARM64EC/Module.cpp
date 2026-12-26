@@ -924,6 +924,10 @@ public:
     return HbNativeCalls::IsStub(RIP);
   }
 
+  FEXCore::HLE::HbNativeStubInfo HbLookupDirectStub(uint64_t Entry) override {
+    return HbNativeCalls::LookupDirectStub(Entry);
+  }
+
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
   }

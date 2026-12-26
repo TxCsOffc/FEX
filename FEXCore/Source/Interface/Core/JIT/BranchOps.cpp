@@ -192,7 +192,7 @@ DEF_OP(ExitFunction) {
       if (Op->Hint == IR::BranchHint::Call) {
         if (!Op->CallReturnBlock.IsInvalid()) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          PendingCallReturnTargetLabel = &CallReturnTargets[IR->GetOp<IR::IROp_CodeBlock>(Op->CallReturnBlock)->ID];
           const auto Tag = CallRetTag(CallReturnAddressReg);
           (void)adr(TMP1, &l_CallReturn);
           stp<ARMEmitter::IndexType::PRE>(Tag, TMP1, REG_CALLRET_SP, -CallRetEntrySize);
@@ -244,6 +244,10 @@ DEF_OP(ExitFunction) {
       }
       sub(TMP1, TMP1, RipReg.X());
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      if (UseCallRetEpoch) {
+        // Cold miss path: acquire-order subsequent L1/cache loads after the CallRetEpoch load above.
+        dmb(ARMEmitter::BarrierScope::ISHLD);
+      }
     }
 
     // L1 Cache
@@ -267,7 +271,7 @@ DEF_OP(ExitFunction) {
       ARMEmitter::ForwardLabel l_CallReturn;
       if (!Op->CallReturnBlock.IsInvalid()) {
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        PendingCallReturnTargetLabel = &CallReturnTargets[IR->GetOp<IR::IROp_CodeBlock>(Op->CallReturnBlock)->ID];
         const auto Tag = CallRetTag(CallReturnAddressReg);
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(Tag, TMP1, REG_CALLRET_SP, -CallRetEntrySize);

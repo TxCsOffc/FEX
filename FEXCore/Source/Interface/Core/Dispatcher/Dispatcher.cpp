@@ -124,6 +124,21 @@ void Dispatcher::EmitDispatcher() {
 
   ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
 
+  // Fast path: when returning from a KeepFPCR ARM64EC call with default FPCR and default MXCSR control/mask bits
+  // (0x1f80, ignoring sticky status flags in bits 5:0), neither mxcsr nor FPCR needs any update.
+  ARMEmitter::ForwardLabel l_SkipFPCRSync;
+  const bool FastFPCRCheck = CTX->HostFeatures.SupportsAFP && !CTX->HostFeatures.SupportsSVE256();
+  if (FastFPCRCheck) {
+    const uint64_t DefaultJITFPCR = FEXCore::Context::HbLazyAFP ? (1U << 2) : ((1U << 2) | (1U << 1));
+    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+    ldr(TMP2.W(), STATE_PTR(CpuStateFrame, State.mxcsr));
+    bic(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x3f);
+    eor(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x1f80);
+    eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, DefaultJITFPCR);
+    orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_SkipFPCRSync);
+  }
+
   // FPCR holds the guest's MXCSR rounding mode, flush to zero and DAZ (bit 19, as in the ARM64EC context mapping)
   // while ARM64EC code runs, and that code may change them on the guest's behalf: the CRT's _controlfp does, through
   // __os_arm64x_set_x64_information. Take them back. The exception masks stay with the emulator (SetX64Mxcsr), the
@@ -143,6 +158,10 @@ void Dispatcher::EmitDispatcher() {
 
   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = true, .SetPredRegs = true});
 
+  if (FastFPCRCheck) {
+    (void)Bind(&l_SkipFPCRSync);
+  }
+
   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
   // using the call-ret stack to avoid unbalancing it.
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
@@ -152,7 +171,15 @@ void Dispatcher::EmitDispatcher() {
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
   }
   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  if (CTX->CallRetEpochEnabled()) {
+    ARMEmitter::ForwardLabel l_ReturnHit;
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_ReturnHit);
+    dmb(ARMEmitter::BarrierScope::ISHLD);
+    (void)b(&LoopTop);
+    (void)Bind(&l_ReturnHit);
+  } else {
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+  }
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, CTX->CallRetEntrySize());

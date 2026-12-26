@@ -4123,6 +4123,7 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
+  JumpTargets.reserve(Blocks->size());
   Ref PrevCodeBlock {};
   for (auto& Target : *Blocks) {
     auto CodeNode = CreateCodeNode(Target.IsEntryPoint, Target.Entry - Entry);
