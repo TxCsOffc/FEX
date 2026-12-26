@@ -297,6 +297,14 @@ function(AddLibrary Name Type)
 endfunction()
 
 AddObject(${PROJECT_NAME}_object)
+
+if (HB_PGO_USE)
+  # Highball: the preserve_all helpers the JIT calls are miscompiled when their profile says "never runs"
+  set_source_files_properties(
+    Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
+    Interface/Core/Interpreter/Fallbacks/StringCompareFallbacks.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-profile-use;-fno-profile-instr-use")
+endif()
 AddLibrary(${PROJECT_NAME} STATIC)
 AddLibrary(${PROJECT_NAME}_shared SHARED)
 

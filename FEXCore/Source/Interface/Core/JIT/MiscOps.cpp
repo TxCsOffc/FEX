@@ -99,7 +99,7 @@ void Arm64JITCore::EmitDebugTrap(ARMEmitter::Register RIP) {
   };
 
   uint64_t Constant {};
-  memcpy(&Constant, &State, sizeof(State));
+  memcpy(&Constant, &State, sizeof(Constant)); // The fields above; the struct has grown past 8 bytes
 
   LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Constant);
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
