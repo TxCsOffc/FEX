@@ -951,10 +951,10 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     }
   };
 
-  auto EmitSlowEC = [&]() {
+  auto EmitSlowEC = [&](uint64_t Target) {
     str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
     add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, RSP, 0);
-    LoadConstant(ARMEmitter::Size::i64Bit, EC_CALL_CHECKER_PC_REG, Info.SlowTarget);
+    LoadConstant(ARMEmitter::Size::i64Bit, EC_CALL_CHECKER_PC_REG, Target);
     ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.HbExitFunctionECKeepFPCR));
     br(TMP2);
   };
@@ -967,20 +967,8 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
       sub(TMP1, TMP1, TMP3);
     }
     sub(TMP1, TMP1, TMP4);
-    ARMEmitter::ForwardLabel l_RetHit;
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_RetHit);
-    if (UseCallRetEpoch) {
-      dmb(ARMEmitter::BarrierScope::ISHLD);
-    }
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-    add(TMP1, TMP1, TMP2);
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
-    sub(TMP1, TMP1, TMP4);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_RetHit);
-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-    str(TMP4, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
-    (void)Bind(&l_RetHit);
+    PendingRetMisses.push_back({{}, TMP4});
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &PendingRetMisses.back().Label);
     ret(TMP2);
   };
 
@@ -988,13 +976,19 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
   CodeData.EntryPoints.emplace(EntryAddr, BlockStartHostCode);
   DebugData->GuestOpcodes.push_back({0, BlockStartHostCode - CodeData.BlockBegin});
 
-  // Keep InlineJITBlockHeader valid for faults (e.g. null/bad pointer in CS) and async suspend reconstruction.
-  adr_OrRestart(TMP1, &HeaderLabel);
-  str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
+  // Pure TEB/constant stubs cannot dereference user pointers and have no suspend traps, so they skip InlineJITBlockHeader.
+  const bool NeedsHeader = Info.Kind != K::GetCurrentThreadId && Info.Kind != K::GetCurrentProcessId &&
+                           Info.Kind != K::GetCurrentProcess && Info.Kind != K::GetCurrentThread &&
+                           Info.Kind != K::RtlGetLastWin32Error && Info.Kind != K::RtlSetLastWin32Error &&
+                           Info.Kind != K::KeepFPCRJump;
+  if (NeedsHeader) {
+    adr_OrRestart(TMP1, &HeaderLabel);
+    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
+  }
 
   switch (Info.Kind) {
   case K::KeepFPCRJump:
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
 
   case K::GetCurrentThreadId:
@@ -1043,7 +1037,7 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     ldr(RAX.X(), ARMEmitter::ExtendedMemOperand(TMP1, RCX.X(), ARMEmitter::ExtendedType::UXTW, 3));
     EmitFastReturn();
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1057,7 +1051,7 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     movz(ARMEmitter::Size::i32Bit, RAX, 1);
     EmitFastReturn();
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1102,7 +1096,7 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     }
 
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1141,7 +1135,7 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     str(TMP4, RCX, 0x10);
     str(TMP1.W(), RCX, 0xc);
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1161,7 +1155,33 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     }
     EmitFastReturn();
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
+    break;
+  }
+
+  case K::RtlReleaseSRWLockExclusive: {
+    ARMEmitter::ForwardLabel l_Slow, l_WakeAll;
+    tst(ARMEmitter::Size::i64Bit, RCX, 3);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    movz(ARMEmitter::Size::i32Bit, TMP1, 1);
+    movk(ARMEmitter::Size::i32Bit, TMP1, 1, 16); // expected = 0x10001 (exclusive, no excl waiters)
+    movz(ARMEmitter::Size::i32Bit, TMP2, 0);      // desired = 0
+    mov(ARMEmitter::Size::i32Bit, TMP3, TMP1);
+    // Release CAS followed by Load-Acquire (ldar) enforces ARMv8 Store-Load ordering against RtlWaitOnAddress.
+    casl(TMP3.W(), TMP2.W(), RCX);
+    cmp(ARMEmitter::Size::i32Bit, TMP3, TMP1);
+    (void)b(ARMEmitter::Condition::CC_NE, &l_Slow);
+    ubfx(ARMEmitter::Size::i64Bit, TMP1, RCX, 4, 8);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP1, ARMEmitter::ShiftType::LSL, 1); // bucket * 3
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Info.AuxPtr);                       // &addr_wait_table[0].waiters
+    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::LSL, 3); // + bucket * 24
+    ldar(TMP1.W(), TMP2);
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &l_WakeAll);
+    EmitFastReturn();
+    (void)Bind(&l_WakeAll);
+    EmitSlowEC(Info.AuxTarget);
+    (void)Bind(&l_Slow);
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1181,7 +1201,7 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     (void)b(ARMEmitter::Condition::CC_NE, &l_Loop);
     EmitFastReturn();
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1203,7 +1223,7 @@ bool Arm64JITCore::EmitDirectNativeStub(ARMEmitter::BackwardLabel& HeaderLabel, 
     (void)b(ARMEmitter::Condition::CC_NE, &l_Loop);
     EmitFastReturn();
     (void)Bind(&l_Slow);
-    EmitSlowEC();
+    EmitSlowEC(Info.SlowTarget);
     break;
   }
 
@@ -1301,6 +1321,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #ifdef _WIN32
   PendingSuspendTraps.clear();
 #endif
+  PendingRetMisses.clear();
   DebugData->GuestOpcodes.clear();
   DebugData->Subblocks.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
@@ -1368,6 +1389,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
 
   bool IsPureLeafBlock = false;
+  bool SkipLeafHeader = false;
   if (!EmittedDirectStub && !DebugWatchActive && !ThreadState->DebugBreakpoints.Active() && !CheckTF && !SingleInst &&
       IR->GetHeader()->BlockCount == 1) {
     auto [FirstBlock, FirstHeader] = *IR->GetBlocks().begin();
@@ -1378,6 +1400,53 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     if (ExitOp->Op == FEXCore::IR::OP_EXITFUNCTION &&
         ExitOp->C<FEXCore::IR::IROp_ExitFunction>()->Hint == FEXCore::IR::BranchHint::Return) {
       IsPureLeafBlock = true;
+      // If the leaf block only performs register ALU/moves (plus the final Pop of the return address),
+      // it has no faulting memory/trap operations and can skip writing InlineJITBlockHeader.
+      SkipLeafHeader = (SpillSlots == 0);
+      if (SkipLeafHeader) {
+        uint32_t PopCount = 0;
+        for (auto [CodeNode, IROp] : IR->GetCode(FirstBlock)) {
+          switch (IROp->Op) {
+          case FEXCore::IR::OP_POP:
+            if (++PopCount > 1) {
+              SkipLeafHeader = false;
+            }
+            break;
+          case FEXCore::IR::OP_LOADMEM:
+          case FEXCore::IR::OP_LOADMEMTSO:
+          case FEXCore::IR::OP_STOREMEM:
+          case FEXCore::IR::OP_STOREMEMTSO:
+          case FEXCore::IR::OP_STOREMEMPAIR:
+          case FEXCore::IR::OP_PUSH:
+          case FEXCore::IR::OP_PUSHTWO:
+          case FEXCore::IR::OP_POPTWO:
+          case FEXCore::IR::OP_DIV:
+          case FEXCore::IR::OP_UDIV:
+          case FEXCore::IR::OP_SYSCALL:
+          case FEXCore::IR::OP_THUNK:
+          case FEXCore::IR::OP_BREAK:
+          case FEXCore::IR::OP_VALIDATECODE:
+          case FEXCore::IR::OP_THREADREMOVECODEENTRY:
+            SkipLeafHeader = false;
+            break;
+          default:
+            if (FEXCore::IR::HasSideEffects(IROp->Op) &&
+                IROp->Op != FEXCore::IR::OP_GUESTOPCODE &&
+                IROp->Op != FEXCore::IR::OP_STOREREGISTER &&
+                IROp->Op != FEXCore::IR::OP_STOREPF &&
+                IROp->Op != FEXCore::IR::OP_STOREAF &&
+                IROp->Op != FEXCore::IR::OP_EXITFUNCTION &&
+                IROp->Op != FEXCore::IR::OP_BEGINBLOCK &&
+                IROp->Op != FEXCore::IR::OP_ENDBLOCK) {
+              SkipLeafHeader = false;
+            }
+            break;
+          }
+          if (!SkipLeafHeader) {
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -1419,7 +1488,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 
-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !IsPureLeafBlock);
+        if (!SkipLeafHeader) {
+          EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !IsPureLeafBlock);
+        }
       }
 
       if (PendingCallReturnTargetLabel) {
@@ -1465,6 +1536,27 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     brk(0xCAFE);
   }
 #endif
+
+  {
+    const bool UseCallRetEpoch = CTX->CallRetEpochEnabled();
+    for (auto& Miss : PendingRetMisses) {
+      BindOrRestart(&Miss.Label);
+      if (UseCallRetEpoch) {
+        dmb(ARMEmitter::BarrierScope::ISHLD);
+      }
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, Miss.RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+      add(TMP1, TMP1, TMP2);
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+      sub(TMP1, TMP1, Miss.RipReg);
+      ARMEmitter::ForwardLabel l_RetL1Hit;
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_RetL1Hit);
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+      str(Miss.RipReg, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+      (void)Bind(&l_RetL1Hit);
+      ret(TMP2);
+    }
+  }
 
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {

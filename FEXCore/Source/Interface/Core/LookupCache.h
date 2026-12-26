@@ -87,12 +87,106 @@ struct GuestToHostMap {
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
 
+  struct SmallPages {
+    static constexpr size_t INLINE_CAP = 2;
+    uint64_t Inline[INLINE_CAP] {};
+    uint32_t InlineCount {};
+    fextl::vector<uint64_t> Extra;
+
+    SmallPages() = default;
+    SmallPages(std::span<const uint64_t> Src) {
+      Assign(Src);
+    }
+    void Assign(std::span<const uint64_t> Src) {
+      const size_t N = Src.size();
+      if (N <= INLINE_CAP) {
+        InlineCount = static_cast<uint32_t>(N);
+        for (size_t i = 0; i < N; ++i) {
+          Inline[i] = Src[i];
+        }
+        Extra.clear();
+      } else {
+        InlineCount = 0;
+        Extra.assign(Src.begin(), Src.end());
+      }
+    }
+    void resize(size_t N) {
+      if (N <= INLINE_CAP) {
+        Extra.clear();
+        InlineCount = static_cast<uint32_t>(N);
+      } else {
+        InlineCount = 0;
+        Extra.resize(N);
+      }
+    }
+    size_t size() const { return Extra.empty() ? InlineCount : Extra.size(); }
+    bool empty() const { return size() == 0; }
+    uint64_t* data() { return Extra.empty() ? Inline : Extra.data(); }
+    const uint64_t* data() const { return Extra.empty() ? Inline : Extra.data(); }
+    uint64_t* begin() { return data(); }
+    uint64_t* end() { return data() + size(); }
+    const uint64_t* begin() const { return data(); }
+    const uint64_t* end() const { return data() + size(); }
+    uint64_t& operator[](size_t i) { return data()[i]; }
+    const uint64_t& operator[](size_t i) const { return data()[i]; }
+    operator std::span<const uint64_t>() const { return {data(), size()}; }
+    template<typename Fn>
+    void ForEach(Fn&& F) const {
+      for (uint64_t P : *this) {
+        F(P);
+      }
+    }
+    fextl::vector<uint64_t> ToVector() const {
+      return fextl::vector<uint64_t>(begin(), end());
+    }
+  };
+
+  struct SmallRanges {
+    static constexpr size_t INLINE_CAP = 2;
+    std::pair<uint64_t, uint64_t> Inline[INLINE_CAP] {};
+    uint32_t InlineCount {};
+    fextl::vector<std::pair<uint64_t, uint64_t>> Extra;
+
+    SmallRanges() = default;
+    SmallRanges(std::span<const std::pair<uint64_t, uint64_t>> Src) {
+      const size_t N = Src.size();
+      if (N <= INLINE_CAP) {
+        InlineCount = static_cast<uint32_t>(N);
+        for (size_t i = 0; i < N; ++i) {
+          Inline[i] = Src[i];
+        }
+      } else {
+        InlineCount = INLINE_CAP;
+        for (size_t i = 0; i < INLINE_CAP; ++i) {
+          Inline[i] = Src[i];
+        }
+        Extra.assign(Src.begin() + INLINE_CAP, Src.end());
+      }
+    }
+    bool empty() const { return InlineCount == 0; }
+    template<typename Fn>
+    void ForEach(Fn&& F) const {
+      for (uint32_t i = 0; i < InlineCount; ++i) {
+        F(Inline[i]);
+      }
+      for (const auto& R : Extra) {
+        F(R);
+      }
+    }
+    fextl::vector<std::pair<uint64_t, uint64_t>> ToVector() const {
+      fextl::vector<std::pair<uint64_t, uint64_t>> V;
+      V.reserve(InlineCount + Extra.size());
+      ForEach([&](const auto& R) { V.push_back(R); });
+      return V;
+    }
+  };
+
   struct BlockEntry {
     uint64_t HostCode;
-    fextl::vector<uint64_t> CodePages;
+    SmallPages CodePages;
     // Highball smc-precise: the guest instruction bytes the block was decoded from, as [first, first + second); empty
     // when unknown (a block from the disk cache), which the store replay treats as touching any store on its pages
-    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
+    SmallRanges Ranges;
     // Highball smc-retire: hash of the bytes in Ranges when the block was compiled (XXH3), 0 when the block may not be
     // reinstated (unknown bytes, or compiled for single steps, breakpoints or an instruction limit)
     uint64_t CodeHash {};
@@ -144,12 +238,14 @@ struct GuestToHostMap {
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+  uint64_t LastCodePage {~0ULL};
+  fextl::vector<uint64_t>* LastCodePageVec {nullptr};
 
   GuestToHostMap();
 
   // Adds to Guest -> Host code mapping
   const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
-                                    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges, uint64_t CodeHash,
+                                    std::span<const std::pair<uint64_t, uint64_t>> Ranges, uint64_t CodeHash,
                                     const LookupCacheWriteLockToken&) {
     // This may replace an existing mapping
     // NOTE: Generally no previous entry should exist, however there is one exception:
@@ -157,8 +253,7 @@ struct GuestToHostMap {
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
     return BlockList
-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()),
-                                             std::move(Ranges), CodeHash})
+      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, SmallPages(CodePages), SmallRanges(Ranges), CodeHash})
       .first->second;
   }
 
@@ -214,6 +309,8 @@ struct GuestToHostMap {
       }
     }
     CodePages.erase(lower, upper);
+    LastCodePage = ~0ULL;
+    LastCodePageVec = nullptr;
   }
 
   // Moves a live block into its set's free or oldest slot (or refreshes the slot holding the same version). Only moves
@@ -252,10 +349,16 @@ struct GuestToHostMap {
     Slot->HostCode = Entry.HostCode;
     Slot->CodeHash = Entry.CodeHash;
     Slot->Stamp = ++RetireClock;
-    Slot->FirstPage = *std::min_element(Entry.CodePages.begin(), Entry.CodePages.end()) >> 12;
-    Slot->LastPage = *std::max_element(Entry.CodePages.begin(), Entry.CodePages.end()) >> 12;
-    Slot->CodePages = std::move(Entry.CodePages);
-    Slot->Ranges = std::move(Entry.Ranges);
+    uint64_t MinPage = ~0ULL, MaxPage = 0;
+    Entry.CodePages.ForEach([&](uint64_t P) {
+      const uint64_t PN = P >> 12;
+      MinPage = std::min(MinPage, PN);
+      MaxPage = std::max(MaxPage, PN);
+    });
+    Slot->FirstPage = MinPage;
+    Slot->LastPage = MaxPage;
+    Slot->CodePages = Entry.CodePages.ToVector();
+    Slot->Ranges = Entry.Ranges.ToVector();
   }
 
   void PurgeRetired(uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
@@ -344,7 +447,8 @@ struct GuestToHostMap {
         Touches = true;
         continue;
       }
-      for (const auto& [RStart, RLength] : bit->second.Ranges) {
+      bit->second.Ranges.ForEach([&](const auto& Range) {
+        const auto [RStart, RLength] = Range;
         if (RStart < Start + Length && Start < RStart + RLength) {
           Touches = true;
         }
@@ -353,7 +457,7 @@ struct GuestToHostMap {
         for (uint64_t a = First; a < Last; a++) {
           Mask[a - Page] = 1;
         }
-      }
+      });
     }
     return Touches;
   }
@@ -367,9 +471,16 @@ struct GuestToHostMap {
     bool rv = false;
 
     for (auto CurrentPage = Start >> 12, EndPage = (Start + Length - 1) >> 12; CurrentPage <= EndPage; CurrentPage++) {
-      auto& CodePage = CodePages[CurrentPage];
-      rv |= CodePage.empty();
-      CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
+      fextl::vector<uint64_t>* VecPtr;
+      if (CurrentPage == LastCodePage && LastCodePageVec) [[likely]] {
+        VecPtr = LastCodePageVec;
+      } else {
+        VecPtr = &CodePages[CurrentPage];
+        LastCodePage = CurrentPage;
+        LastCodePageVec = VecPtr;
+      }
+      rv |= VecPtr->empty();
+      VecPtr->insert(VecPtr->end(), Addresses.begin(), Addresses.end());
     }
 
     return rv;
@@ -541,6 +652,20 @@ public:
     CacheBlockMapping(Address, Entry, true, lk);
   }
 
+  // Highball: batch-insert all entry points of a compiled unit under one write lock.
+  void AddBlockMappings(FEXCore::Core::InternalThreadState* Thread, const auto& EntryPoints, std::span<const uint64_t> CodePages,
+                        const fextl::vector<std::pair<uint64_t, uint64_t>>& Ranges, uint64_t CodeHash) {
+    std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
+      Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
+    auto lk = Shared->AcquireWriteLock();
+    LockTime.reset();
+
+    for (const auto& [GuestAddr, HostAddr] : EntryPoints) {
+      const auto& Entry = Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, Ranges, CodeHash, lk);
+      CacheBlockMapping(GuestAddr, Entry, true, lk);
+    }
+  }
+
   // Highball smc-retire: puts a retired block back (its bytes verified by the caller) unless the map was cleared since
   // the lookup that found it (Generation), and frees its slot. Returns whether it was put back.
   bool ReinstateRetiredBlock(uint64_t Generation, const GuestToHostMap::RetiredBlock& R) {
@@ -618,6 +743,8 @@ public:
     }
     bool ret = upper != lower;
     CachedCodePages.erase(lower, upper);
+    LastCachedPage = ~0ULL;
+    LastCachedPageSet = nullptr;
     return ret;
   }
 
@@ -666,13 +793,21 @@ private:
   }
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
-    for (const auto& CodePage : Entry.CodePages) {
+    Entry.CodePages.ForEach([&](uint64_t CodePage) {
+      const uint64_t PageNum = CodePage >> 12;
       if (CachePageFilterEnabled()) {
-        const uint64_t Bit = CachePageFilterBit(CodePage >> 12);
+        const uint64_t Bit = CachePageFilterBit(PageNum);
         CachedPageFilter[Bit >> 6].fetch_or(1ULL << (Bit & 63), std::memory_order_relaxed);
       }
-      CachedCodePages[CodePage >> 12].insert(Address);
-    }
+      if (PageNum == LastCachedPage && LastCachedPageSet) [[likely]] {
+        LastCachedPageSet->insert(Address);
+      } else {
+        auto& Set = CachedCodePages[PageNum];
+        LastCachedPage = PageNum;
+        LastCachedPageSet = &Set;
+        Set.insert(Address);
+      }
+    });
 
     // Do L1
     AddL1Entry(Address, Entry.HostCode);
@@ -752,6 +887,8 @@ private:
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+  uint64_t LastCachedPage {~0ULL};
+  fextl::robin_set<uint64_t>* LastCachedPageSet {nullptr};
 
   uintptr_t PagePointer;
   uintptr_t PageMemory;

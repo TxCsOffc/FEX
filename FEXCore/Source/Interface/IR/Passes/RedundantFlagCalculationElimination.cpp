@@ -246,7 +246,8 @@ private:
   fextl::vector<BlockInfo> BlockMapStorage;
   RingWorklist WorklistStorage;
 
-  FlagInfo Classify(IROp_Header* Node);
+  FlagInfo ClassifySpecial(IROp_Header* Node);
+  inline FlagInfo Classify(IROp_Header* Node);
   unsigned FlagsForCondClassType(CondClass Cond);
   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
@@ -436,12 +437,15 @@ constexpr auto FlagInfos = [] {
   return ret;
 }();
 
-FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
-  FlagInfo Info = FlagInfos[IROp->Op];
-  if (!Info.Special()) {
+inline FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* Node) {
+  FlagInfo Info = FlagInfos[Node->Op];
+  if (!Info.Special()) [[likely]] {
     return Info;
   }
+  return ClassifySpecial(Node);
+}
 
+FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
   switch (IROp->Op) {
   case OP_NZCVSELECT:
   case OP_NZCVSELECTINCREMENT: {
@@ -640,55 +644,57 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   while (true) {
     auto [CodeNode, IROp] = CodeLast();
 
-    // Optimizing flags can cause earlier flag reads to become dead but dead
-    // flag reads should not impede optimiation of earlier dead flag writes.
-    // We must DCE as we go to ensure we converge in a single iteration.
-    if (!EliminateDeadCode(IREmit, CodeNode, IROp)) {
-      // Optimiation algorithm: For each flag written...
-      //
-      //  If the flag has a later read (per FlagsRead), remove the flag from
-      //  FlagsRead, since the reader is covered by this write.
-      //
-      //  Else, there is no later read, so remove the flag write (if we can).
-      //  This is the active part of the optimization.
-      //
-      // Then, add each flag read to FlagsRead.
-      //
-      // This order is important: instructions that read-modify-write flags
-      // (like adcs) first read flags, then write flags. Since we're iterating
-      // the block backwards, that means we handle the write first.
-      struct FlagInfo Info = Classify(IROp);
+    if (IROp->Op != OP_GUESTOPCODE) {
+      // Optimizing flags can cause earlier flag reads to become dead but dead
+      // flag reads should not impede optimiation of earlier dead flag writes.
+      // We must DCE as we go to ensure we converge in a single iteration.
+      if (!EliminateDeadCode(IREmit, CodeNode, IROp)) {
+        // Optimiation algorithm: For each flag written...
+        //
+        //  If the flag has a later read (per FlagsRead), remove the flag from
+        //  FlagsRead, since the reader is covered by this write.
+        //
+        //  Else, there is no later read, so remove the flag write (if we can).
+        //  This is the active part of the optimization.
+        //
+        // Then, add each flag read to FlagsRead.
+        //
+        // This order is important: instructions that read-modify-write flags
+        // (like adcs) first read flags, then write flags. Since we're iterating
+        // the block backwards, that means we handle the write first.
+        struct FlagInfo Info = Classify(IROp);
 
-      if (!Info.Trivial()) {
-        bool Eliminated = false;
+        if (!Info.Trivial()) {
+          bool Eliminated = false;
 
-        if ((FlagsRead & Info.Write()) == 0) {
-          if ((Info.CanEliminate() || Info.Replacement()) && CodeNode->GetUses() == 0) {
-            IREmit->Remove(CodeNode);
-            Eliminated = true;
-          } else if (Info.Replacement()) {
-            IROp->Op = Info.Replacement();
+          if ((FlagsRead & Info.Write()) == 0) {
+            if ((Info.CanEliminate() || Info.Replacement()) && CodeNode->GetUses() == 0) {
+              IREmit->Remove(CodeNode);
+              Eliminated = true;
+            } else if (Info.Replacement()) {
+              IROp->Op = Info.Replacement();
+            }
+          } else if (Info.ReplacementNoWrite() && CodeNode->GetUses() == 0) {
+            IROp->Op = Info.ReplacementNoWrite();
           }
-        } else if (Info.ReplacementNoWrite() && CodeNode->GetUses() == 0) {
-          IROp->Op = Info.ReplacementNoWrite();
-        }
 
-        // If we don't care about the sign or carry, we can optimize testnz.
-        // Carry is inverted between testz and testnz so we check that too. Note
-        // this flag is outside of the if, since the TestNZ might result from
-        // optimizing AndWithFlags, and we need to converge locally in a single
-        // iteration.
-        if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C))) {
-          IROp->Op = OP_TESTZ;
-        }
+          // If we don't care about the sign or carry, we can optimize testnz.
+          // Carry is inverted between testz and testnz so we check that too. Note
+          // this flag is outside of the if, since the TestNZ might result from
+          // optimizing AndWithFlags, and we need to converge locally in a single
+          // iteration.
+          if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C))) {
+            IROp->Op = OP_TESTZ;
+          }
 
-        FlagsRead &= ~Info.Write();
+          FlagsRead &= ~Info.Write();
 
-        // If we eliminated the instruction, we eliminate its read too. This
-        // check is required to ensure the pass converges locally in a single
-        // iteration.
-        if (!Eliminated) {
-          FlagsRead |= Info.Read();
+          // If we eliminated the instruction, we eliminate its read too. This
+          // check is required to ensure the pass converges locally in a single
+          // iteration.
+          if (!Eliminated) {
+            FlagsRead |= Info.Read();
+          }
         }
       }
     }

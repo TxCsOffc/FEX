@@ -1312,19 +1312,13 @@ public:
       RectifyCarryInvert(CFInvertedABI);
 
       // Also we can't trust the LastDef or PrevDef arrays accross block boundaries, so clear them as well.
-      for (auto& Def : RegCache.LastDef) {
-        Def = nullptr;
+      if (RegCache.Index != 0) {
+        memset(RegCache.LastDef, 0, sizeof(RegCache.LastDef));
+        memset(RegCache.PrevDef, 0, sizeof(RegCache.PrevDef));
+        memset(RegCache.LastDefIndex, 0, sizeof(RegCache.LastDefIndex));
+        memset(RegCache.PrevDefIndex, 0, sizeof(RegCache.PrevDefIndex));
+        RegCache.Index = 0;
       }
-      for (auto& Def : RegCache.PrevDef) {
-        Def = nullptr;
-      }
-      for (auto& DefIndex : RegCache.LastDefIndex) {
-        DefIndex = 0;
-      }
-      for (auto& DefIndex : RegCache.PrevDefIndex) {
-        DefIndex = 0;
-      }
-      RegCache.Index = 0;
     }
 
     if (!MMXOnly) {

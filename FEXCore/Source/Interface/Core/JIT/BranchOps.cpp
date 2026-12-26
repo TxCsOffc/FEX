@@ -236,18 +236,18 @@ DEF_OP(ExitFunction) {
 #endif
 
     if (Op->Hint == IR::BranchHint::Return) {
-      // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+      // First try to pop from the call-ret stack; on a hit (99.99%), fall straight into ret(TMP2) with a not-taken
+      // branch and emit the cold L1 lookup out-of-line at the end of the JIT unit.
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, CallRetEntrySize);
       if (UseCallRetEpoch) {
         HbLoadCallRetEpoch(TMP3);
         sub(TMP1, TMP1, TMP3);
       }
       sub(TMP1, TMP1, RipReg.X());
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
-      if (UseCallRetEpoch) {
-        // Cold miss path: acquire-order subsequent L1/cache loads after the CallRetEpoch load above.
-        dmb(ARMEmitter::BarrierScope::ISHLD);
-      }
+      PendingRetMisses.push_back({{}, RipReg.X()});
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &PendingRetMisses.back().Label);
+      ret(TMP2);
+      return;
     }
 
     // L1 Cache

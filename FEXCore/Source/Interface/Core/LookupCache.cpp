@@ -102,8 +102,10 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // Clear L1 and L2 by clearing the full cache.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
 
-  // TODO: Rename this member to avoid confusion with code caching
+  // Highball: reset last-page caches when clearing.
   CachedCodePages.clear();
+  LastCachedPage = ~0ULL;
+  LastCachedPageSet = nullptr;
 }
 
 void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
@@ -117,6 +119,9 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   // All code is gone, clear the block list
   BlockList.clear();
+  CodePages.clear();
+  LastCodePage = ~0ULL;
+  LastCodePageVec = nullptr;
   // and the retired blocks (Highball smc-retire)
   for (auto& R : Retired) {
     R.Address = 0;

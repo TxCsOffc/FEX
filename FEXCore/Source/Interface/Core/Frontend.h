@@ -6,7 +6,9 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CodeCache.h>
+#include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/ThreadPoolAllocator.h>
+#include "Interface/Core/JIT/DebugData.h"
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/robin_map.h>
@@ -190,6 +192,19 @@ public:
     ExecutableRangeBase = ExecutableRangeEnd = 0;
   }
 
+  // Highball: cache QueryGuestExecutableRange across FastUD and SetupDecodeInstructionsAtEntry.
+  FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t Address);
+  FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeCached(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+    if (Address >= ExecutableRangeBase && Address < ExecutableRangeEnd) [[likely]] {
+      return {ExecutableRangeBase, ExecutableRangeEnd - ExecutableRangeBase, ExecutableRangeWritable};
+    }
+    return QueryExecutableRangeSlow(Thread, Address);
+  }
+
+  FEXCore::Core::DebugData ReusableDebugData;
+  fextl::vector<uint64_t> ReusableCodePages;
+  fextl::vector<std::pair<uint64_t, uint64_t>> ReusableCodeRanges;
+
   // Highball: whether the current compile's entry point lies in read-write-execute memory
   bool IsEntryWritable() const {
     return EntryWritable;
@@ -268,6 +283,7 @@ private:
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
+  bool FastDecodeInRange {};
   bool EntryWritable {};
   bool EntryHot {};
   bool HitNonExecutableRange {};

@@ -407,16 +407,66 @@ def print_ir_sizes():
     // Make sure our array maps directly to the IROps enum
     static_assert(IRSizes[IROps::OP_LAST] == -1ULL);
 
-    [[nodiscard]] inline size_t GetSize(IROps Op) { return IRSizes[Op]; }
+    struct IROpMeta {
+      uint8_t RAArgs;
+      uint8_t Args;
+      uint8_t FlagsAndClass; // bits 0..3: RegClass, bit 4: HasDest, bit 5: HasSideEffects, bit 6: ImplicitFlagClobber, bit 7: IsSRA
+      int8_t TiedSource;     // bits 0..6 signed (-1 or 0..3), bit 7 unused (LoweredX87 stored separately or below)
+
+      [[nodiscard]] constexpr FEXCore::IR::RegClass GetRegClass() const { return static_cast<FEXCore::IR::RegClass>(FlagsAndClass & 0x0F); }
+      [[nodiscard]] constexpr bool HasDest() const { return (FlagsAndClass & 0x10) != 0; }
+      [[nodiscard]] constexpr bool HasSideEffects() const { return (FlagsAndClass & 0x20) != 0; }
+      [[nodiscard]] constexpr bool ImplicitFlagClobber() const { return (FlagsAndClass & 0x40) != 0; }
+      [[nodiscard]] constexpr bool IsSRA() const { return (FlagsAndClass & 0x80) != 0; }
+    };
+
+    inline constexpr std::array<IROpMeta, OP_LAST + 1> IROpMetas = {{
+    """))
+
+    sra_ops = {"LoadRegister", "LoadPF", "LoadAF", "StoreRegister", "StorePF", "StoreAF"}
+    for op in IROps:
+        if op.Name == "Last":
+            output_file.write("\t{0, 0, static_cast<uint8_t>(RegClass::Invalid), -1},\n")
+            continue
+        ssa_args = op.SSAArgNum
+        ra_args = op.RAOverride if op.RAOverride != -1 else ssa_args
+        if op.HasDest and op.DestType is None:
+            ExitError("IR op {} has destination with no destination class".format(op.Name))
+        if op.HasDest and op.DestType == "SSA":
+            reg_cls = "RegClass::Complex"
+        elif op.HasDest:
+            reg_cls = f"RegClass::{op.DestType}"
+        else:
+            reg_cls = "RegClass::Invalid"
+        flags = 0
+        if op.HasDest:
+            flags |= 0x10
+        if op.HasSideEffects:
+            flags |= 0x20
+        if op.ImplicitFlagClobber:
+            flags |= 0x40
+        if op.Name in sra_ops:
+            flags |= 0x80
+        output_file.write(f"\t{{{ra_args}, {ssa_args}, static_cast<uint8_t>(static_cast<uint8_t>({reg_cls}) | 0x{flags:02x}), {op.TiedSource}}},\n")
+
+    output_file.write("}};\n\n")
+    output_file.write("inline constexpr std::array<uint8_t, OP_LAST + 1> IRLoweredX87 = {\n")
+    for op in IROps:
+        output_file.write("\t{},\n".format("1" if op.LoweredX87 else "0"))
+    output_file.write(textwrap.dedent("""
+    };
+
+    [[nodiscard]] inline constexpr size_t GetSize(IROps Op) { return IRSizes[Op]; }
+    [[nodiscard]] inline constexpr IROpMeta GetOpMeta(IROps Op) { return IROpMetas[Op]; }
     [[nodiscard, gnu::const]] std::string_view const& GetName(IROps Op);
-    [[nodiscard, gnu::const]] uint8_t GetArgs(IROps Op);
-    [[nodiscard, gnu::const]] uint8_t GetRAArgs(IROps Op);
-    [[nodiscard, gnu::const]] FEXCore::IR::RegClass GetRegClass(IROps Op);
-    [[nodiscard, gnu::const]] bool HasSideEffects(IROps Op);
-    [[nodiscard, gnu::const]] bool ImplicitFlagClobber(IROps Op);
-    [[nodiscard, gnu::const]] bool GetHasDest(IROps Op);
-    [[nodiscard, gnu::const]] bool LoweredX87(IROps Op);
-    [[nodiscard, gnu::const]] int8_t TiedSource(IROps Op);
+    [[nodiscard]] inline constexpr uint8_t GetArgs(IROps Op) { return IROpMetas[Op].Args; }
+    [[nodiscard]] inline constexpr uint8_t GetRAArgs(IROps Op) { return IROpMetas[Op].RAArgs; }
+    [[nodiscard]] inline constexpr FEXCore::IR::RegClass GetRegClass(IROps Op) { return IROpMetas[Op].GetRegClass(); }
+    [[nodiscard]] inline constexpr bool HasSideEffects(IROps Op) { return IROpMetas[Op].HasSideEffects(); }
+    [[nodiscard]] inline constexpr bool ImplicitFlagClobber(IROps Op) { return IROpMetas[Op].ImplicitFlagClobber(); }
+    [[nodiscard]] inline constexpr bool GetHasDest(IROps Op) { return IROpMetas[Op].HasDest(); }
+    [[nodiscard]] inline constexpr bool LoweredX87(IROps Op) { return IRLoweredX87[Op] != 0; }
+    [[nodiscard]] inline constexpr int8_t TiedSource(IROps Op) { return IROpMetas[Op].TiedSource; }
 
     #undef IROP_SIZES
     #endif
@@ -424,31 +474,6 @@ def print_ir_sizes():
 
 def print_ir_reg_classes():
     output_file.write("#ifdef IROP_REG_CLASSES_IMPL\n")
-
-    output_file.write("constexpr std::array<FEXCore::IR::RegClass, IROps::OP_LAST + 1> IRRegClasses = {\n")
-    for op in IROps:
-        if op.Name == "Last":
-            output_file.write("\tRegClass::Invalid,\n")
-        else:
-            if op.HasDest and op.DestType is None:
-                ExitError("IR op {} has destination with no destination class".format(op.Name))
-
-            if op.HasDest and op.DestType == "SSA": # Special case SSA type
-                output_file.write("\tRegClass::Complex,\n")
-            elif op.HasDest:
-                output_file.write("\tRegClass::{},\n".format(op.DestType))
-            else:
-                # No destination so it has an invalid destination class
-                output_file.write("\tRegClass::Invalid, // No destination\n")
-
-
-    output_file.write("};\n\n")
-
-    output_file.write("// Make sure our array maps directly to the IROps enum\n")
-    output_file.write("static_assert(IRRegClasses[IROps::OP_LAST] == RegClass::Invalid);\n\n")
-
-    output_file.write("FEXCore::IR::RegClass GetRegClass(IROps Op) { return IRRegClasses[Op]; }\n\n")
-
     output_file.write("#undef IROP_REG_CLASSES_IMPL\n")
     output_file.write("#endif\n\n")
 
@@ -473,84 +498,16 @@ def print_ir_getname():
 # Print out the number of SSA args that need to be RA'd
 def print_ir_getraargs():
     output_file.write("#ifdef IROP_GETRAARGS_IMPL\n")
-
-    output_file.write("constexpr std::array<uint8_t, OP_LAST + 1> IRRAArgs = {\n")
-    for op in IROps:
-        SSAArgs = op.SSAArgNum
-
-        if op.RAOverride != -1:
-            if op.RAOverride > op.SSAArgNum:
-                ExitError("Op {} has RA override of {} which is more than total SSA values {}. This doesn't work".format(op.Name, op.RAOverride, op.SSAArgNum))
-            SSAArgs = op.RAOverride
-
-        output_file.write("\t{},\n".format(SSAArgs))
-
-    output_file.write("};\n\n")
-
-
-    output_file.write("constexpr std::array<uint8_t, OP_LAST + 1> IRArgs = {\n")
-    for op in IROps:
-        SSAArgs = op.SSAArgNum
-        output_file.write("\t{},\n".format(SSAArgs))
-
-    output_file.write("};\n\n")
-
-    output_file.write("uint8_t GetRAArgs(IROps Op) {\n")
-    output_file.write("  return IRRAArgs[Op];\n")
-    output_file.write("}\n")
-
-    output_file.write("uint8_t GetArgs(IROps Op) {\n")
-    output_file.write("  return IRArgs[Op];\n")
-    output_file.write("}\n")
-
     output_file.write("#undef IROP_GETRAARGS_IMPL\n")
     output_file.write("#endif\n\n")
 
 def print_ir_hassideeffects():
     output_file.write("#ifdef IROP_HASSIDEEFFECTS_IMPL\n")
-
-    for prop, T in [
-        ("HasSideEffects", "bool"),
-        ("ImplicitFlagClobber", "bool"),
-        ("LoweredX87", "bool"),
-        ("TiedSource", "int8_t"),
-    ]:
-        output_file.write(
-            f"constexpr std::array<{'uint8_t' if T == 'bool' else T}, OP_LAST + 1> {prop}_ = {{\n"
-        )
-        for op in IROps:
-            if T == "bool":
-                output_file.write(
-                    "\t{},\n".format(("true" if getattr(op, prop) else "false"))
-                )
-            else:
-                output_file.write(f"\t{getattr(op, prop)},\n")
-
-        output_file.write("};\n\n")
-
-        output_file.write(f"{T} {prop}(IROps Op) {{\n")
-        output_file.write(f"  return {prop}_[Op];\n")
-        output_file.write("}\n")
-
     output_file.write("#undef IROP_HASSIDEEFFECTS_IMPL\n")
     output_file.write("#endif\n\n")
 
 def print_ir_gethasdest():
     output_file.write("#ifdef IROP_GETHASDEST_IMPL\n")
-
-    output_file.write("constexpr std::array<bool, OP_LAST + 1> IRDest = {\n")
-    for op in IROps:
-        if op.HasDest:
-            output_file.write("\ttrue,\n")
-        else:
-            output_file.write("\tfalse,\n")
-
-    output_file.write("};\n\n")
-
-    output_file.write("bool GetHasDest(IROps Op) {\n")
-    output_file.write("  return IRDest[Op];\n")
-    output_file.write("}\n")
-
     output_file.write("#undef IROP_GETHASDEST_IMPL\n")
     output_file.write("#endif\n\n")
 

@@ -51,10 +51,31 @@ namespace CPU {
 
     virtual ~CPUBackend();
 
+    struct EntryPointList {
+      fextl::vector<std::pair<uint64_t, uint8_t*>> Data;
+
+      auto begin() { return Data.begin(); }
+      auto end() { return Data.end(); }
+      auto begin() const { return Data.begin(); }
+      auto end() const { return Data.end(); }
+      size_t size() const { return Data.size(); }
+      bool empty() const { return Data.empty(); }
+      void clear() { Data.clear(); }
+      void emplace(uint64_t Guest, uint8_t* Host) { Data.emplace_back(Guest, Host); }
+      uint8_t* operator[](uint64_t Guest) const {
+        for (const auto& [G, H] : Data) {
+          if (G == Guest) {
+            return H;
+          }
+        }
+        return nullptr;
+      }
+    };
+
     struct CompiledCode {
       // Where this code block begins.
       uint8_t* BlockBegin;
-      fextl::map<uint64_t, uint8_t*> EntryPoints;
+      EntryPointList EntryPoints;
       // The total size of the codeblock from [BlockBegin, BlockBegin+Size).
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in

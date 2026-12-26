@@ -437,8 +437,13 @@ public:
 
   void ReplaceNodeArgument(Ref Node, uint8_t Arg, Ref NewArg);
 
-  void Remove(Ref Node);
-  void RemovePostRA(Ref Node);
+  void Remove(Ref Node) {
+    RemoveArgUses(Node);
+    Node->Unlink(DualListData.ListBegin());
+  }
+  void RemovePostRA(Ref Node) {
+    Node->Unlink(DualListData.ListBegin());
+  }
 
   void CopyData(const IREmitter& rhs) {
     LOGMAN_THROW_A_FMT(rhs.DualListData.DataBackingSize() <= DualListData.DataBackingSize(), "Trying to take ownership of data that is too "
@@ -520,7 +525,12 @@ public:
     LOGMAN_THROW_A_FMT(CurrentIROp->Header.Op == IROps::OP_CODEBLOCK, "Invalid");
 #endif
 
-    CodeNode->append(DualListData.ListBegin(), Next);
+    const uintptr_t ListBegin = DualListData.ListBegin();
+    const bool WasTail = CodeNode->Header.Next.GetNode(ListBegin) == InvalidNode;
+    CodeNode->append(ListBegin, Next);
+    if (WasTail) {
+      LastCodeBlock = Next;
+    }
   }
 
   IRPair<IROp_CodeBlock> CreateNewCodeBlockAtEnd() {
@@ -530,7 +540,18 @@ public:
   void SetCurrentCodeBlock(Ref Node);
 
 protected:
-  void RemoveArgUses(Ref Node);
+  void RemoveArgUses(Ref Node) {
+    uintptr_t ListBegin = DualListData.ListBegin();
+    uintptr_t DataBegin = DualListData.DataBegin();
+
+    FEXCore::IR::IROp_Header* IROp = Node->Op(DataBegin);
+
+    const uint8_t NumArgs = IR::GetArgs(IROp->Op);
+    for (uint8_t i = 0; i < NumArgs; ++i) {
+      auto ArgNode = IROp->Args[i].GetNode(ListBegin);
+      ArgNode->RemoveUse();
+    }
+  }
 
   Ref CreateNode(IROp_Header* Op) {
     uintptr_t ListBegin = DualListData.ListBegin();
@@ -575,6 +596,7 @@ protected:
 
   Ref InvalidNode {};
   Ref CurrentCodeBlock {};
+  Ref LastCodeBlock {};
   fextl::vector<Ref> CodeBlocks;
   uint64_t Entry {};
   bool SupportsTSOImm9 {};

@@ -1069,7 +1069,9 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
       Thread->OpDispatcher->DelayedDisownBuffer();
       Thread->FrontendDecoder->ValidateDisownedOrFree();
       Thread->OpDispatcher->ValidateDisownedOrFree();
-      return {.CompiledCode = {.BlockBegin = reinterpret_cast<uint8_t*>(Block), .EntryPoints = {{GuestRIP, reinterpret_cast<uint8_t*>(Block)}}},
+      CPU::CPUBackend::CompiledCode RacedCode {.BlockBegin = reinterpret_cast<uint8_t*>(Block)};
+      RacedCode.EntryPoints.emplace(GuestRIP, reinterpret_cast<uint8_t*>(Block));
+      return {.CompiledCode = std::move(RacedCode),
               .DebugData = nullptr,
               .StartAddr = 0,
               .Length = 0,
@@ -1077,12 +1079,14 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
     }
   }
 
-  auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
+  auto* DebugData = &Thread->FrontendDecoder->ReusableDebugData;
+  DebugData->HostCodeSize = 0;
+  DebugData->Relocations = nullptr;
 
   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
 
-  auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+  auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData, TFSet);
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();
@@ -1091,7 +1095,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   Thread->OpDispatcher->ValidateDisownedOrFree();
   return {
     .CompiledCode = std::move(CompiledCode),
-    .DebugData = std::move(DebugData),
+    .DebugData = DebugData,
     .StartAddr = StartAddr,
     .Length = Length,
     .NeedsAddGuestCodeRanges = NeedsAddGuestCodeRanges,
@@ -1179,7 +1183,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   if (FastUDEnabled && MaxInst == 0 && !Thread->DebugBreakpoints.Active() &&
       !Frame->State.flags[X86State::RFLAG_TF_RAW_LOC] && !CodeCache.IsGeneratingCache &&
       !HasCustomIRHandlers.load(std::memory_order_relaxed)) {
-    const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    const auto Range = Thread->FrontendDecoder->QueryExecutableRangeCached(Thread, GuestRIP);
     if (Range.Size && GuestRIP >= Range.Base && GuestRIP - Range.Base < Range.Size) {
       const uint8_t Opcode = *reinterpret_cast<const uint8_t*>(GuestRIP);
       CountFastUD(16 + Opcode);
@@ -1266,10 +1270,13 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 #endif
 
-  std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+  std::optional<ExecutableFileSectionInfo> Region =
+    (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache() || CodeMapWriter) ?
+      SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP) :
+      std::nullopt;
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
-  {
+  if (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache()) {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
     // Code carrying a thread's debug breakpoints is neither loaded from nor stored to the disk cache
     if (!Thread->DebugBreakpoints.Active()) {
@@ -1433,7 +1440,8 @@ RecompileForSMC:
     }
   }
 
-  fextl::vector<uint64_t> CodePages;
+  auto& CodePages = Thread->FrontendDecoder->ReusableCodePages;
+  CodePages.clear();
 
   if (NeedsAddGuestCodeRanges) {
     // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
@@ -1507,7 +1515,8 @@ RecompileForSMC:
 
   // Highball smc-precise: the instruction bytes this compilation decoded (consecutive instructions merged into ranges), so
   // a write fault on one of its pages can tell a store into data from a store into code
-  fextl::vector<std::pair<uint64_t, uint64_t>> CodeRanges;
+  auto& CodeRanges = Thread->FrontendDecoder->ReusableCodeRanges;
+  CodeRanges.clear();
   // Highball smc-retire: and their hash, which lets a retired copy of this block come back (0: it may not)
   uint64_t CodeHash = 0;
   if (NeedsAddGuestCodeRanges) {
@@ -1583,12 +1592,9 @@ RecompileForSMC:
     HashSlot = CodeHash & ~1ULL;
   }
 
-  // Insert to lookup cache
-  for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, CodeRanges, CodeHash);
-    // Highball (diagnosis v13): same = entry points inserted
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresUnchanged, 1);
-  }
+  // Insert to lookup cache (batched under a single write lock)
+  Thread->LookupCache->AddBlockMappings(Thread, CompiledCode.EntryPoints, CodePages, CodeRanges, CodeHash);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresUnchanged, CompiledCode.EntryPoints.size());
   Thread->FrontendDecoder->MarkKnownBlocks();
 
   // Clear any relocations that might have been generated

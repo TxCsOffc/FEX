@@ -95,6 +95,7 @@ void IREmitter::ResetWorkingList() {
   InvalidNode = reinterpret_cast<Ref>(DualListData.ListAllocate(sizeof(OrderedNode)));
   memset(InvalidNode, 0, sizeof(OrderedNode));
   CurrentCodeBlock = nullptr;
+  LastCodeBlock = nullptr;
 }
 
 void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
@@ -134,29 +135,6 @@ void IREmitter::ReplaceNodeArgument(Ref Node, uint8_t Arg, Ref NewArg) {
   IROp->Args[Arg].NodeOffset = NewArg->Wrapped(ListBegin).NodeOffset;
 }
 
-void IREmitter::RemoveArgUses(Ref Node) {
-  uintptr_t ListBegin = DualListData.ListBegin();
-  uintptr_t DataBegin = DualListData.DataBegin();
-
-  FEXCore::IR::IROp_Header* IROp = Node->Op(DataBegin);
-
-  const uint8_t NumArgs = IR::GetArgs(IROp->Op);
-  for (uint8_t i = 0; i < NumArgs; ++i) {
-    auto ArgNode = IROp->Args[i].GetNode(ListBegin);
-    ArgNode->RemoveUse();
-  }
-}
-
-void IREmitter::RemovePostRA(Ref Node) {
-  Node->Unlink(DualListData.ListBegin());
-}
-
-void IREmitter::Remove(Ref Node) {
-  RemoveArgUses(Node);
-
-  Node->Unlink(DualListData.ListBegin());
-}
-
 IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertAfter) {
   auto OldCursor = GetWriteCursor();
 
@@ -167,11 +145,11 @@ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertA
   } else {
     LOGMAN_THROW_A_FMT(CurrentCodeBlock != nullptr, "CurrentCodeBlock must not be null here");
 
-    // Find last block
-    auto LastBlock = CurrentCodeBlock;
-
-    while (LastBlock->Header.Next.GetNode(DualListData.ListBegin()) != InvalidNode) {
-      LastBlock = LastBlock->Header.Next.GetNode(DualListData.ListBegin());
+    // Start from tracked tail for O(1) append (walk forward only if another caller bypassed LinkCodeBlocks).
+    auto LastBlock = LastCodeBlock ? LastCodeBlock : CurrentCodeBlock;
+    const uintptr_t ListBegin = DualListData.ListBegin();
+    while (LastBlock->Header.Next.GetNode(ListBegin) != InvalidNode) {
+      LastBlock = LastBlock->Header.Next.GetNode(ListBegin);
     }
 
     // Append it after the last block

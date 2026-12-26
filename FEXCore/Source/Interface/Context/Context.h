@@ -605,7 +605,7 @@ public:
 
   struct CompileCodeResult {
     CPU::CPUBackend::CompiledCode CompiledCode;
-    fextl::unique_ptr<FEXCore::Core::DebugData> DebugData;
+    FEXCore::Core::DebugData* DebugData;
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;

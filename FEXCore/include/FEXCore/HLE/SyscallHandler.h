@@ -40,6 +40,7 @@ enum class HbNativeStubKind : uint8_t {
   RtlLeaveCriticalSection,
   RtlAcquireSRWLockExclusive,
   RtlTryAcquireSRWLockExclusive,
+  RtlReleaseSRWLockExclusive,
   RtlAcquireSRWLockShared,
   RtlReleaseSRWLockShared,
   RtlQueryPerformanceCounter,
@@ -48,6 +49,8 @@ enum class HbNativeStubKind : uint8_t {
 struct HbNativeStubInfo {
   HbNativeStubKind Kind {HbNativeStubKind::None};
   uint64_t SlowTarget {0};
+  uint64_t AuxTarget {0};
+  uint64_t AuxPtr {0};
 };
 
 class SyscallHandler;

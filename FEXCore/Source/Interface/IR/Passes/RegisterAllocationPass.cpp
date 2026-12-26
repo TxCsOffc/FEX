@@ -604,42 +604,48 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         auto [CodeNode, IROp] = CodeLast();
         // End of iteration gunk
 
-        // Record preferred registers for SRA. We also record the Node accessing
-        // each register, used below. Since we initialized Class->Available,
-        // RegToSSA is otherwise undefined so we can stash our temps there.
-        if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
-          auto Reg = DecodeSRAReg(IROp, CodeNode);
+        if (IROp->Op != OP_GUESTOPCODE && IROp->Op != OP_INLINECONSTANT) {
+          const auto Meta = IR::GetOpMeta(IROp->Op);
+          const uint32_t CodeID = IR->GetID(CodeNode).Value;
 
-          PreferredReg[IR->GetID(Node).Value] = Reg;
-          GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
-        }
+          // Record preferred registers for SRA. We also record the Node accessing
+          // each register, used below. Since we initialized Class->Available,
+          // RegToSSA is otherwise undefined so we can stash our temps there.
+          if (Meta.IsSRA()) {
+            auto Node = DecodeSRANode(IROp, CodeNode);
+            auto Reg = DecodeSRAReg(IROp, CodeNode);
 
-        // Coalescing an SRA store is equivalent to hoisting the store,
-        // implying write-after-write and read-after-write hazards. We can only
-        // coalesce if there is no intervening load/store.
-        //
-        // Since we're walking backwards, RegToSSA tracks
-        // the first load/store after CodeNode. That first instruction is the
-        // store in question iff there is no intervening load/store.
-        //
-        // Reset PreferredReg if that is not the case, ensuring SRA correctness.
-        if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
-          auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
-          IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
-
-          if (CodeNode != DecodeSRANode(Header, Node)) {
-            PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
+            PreferredReg[IR->GetID(Node).Value] = Reg;
+            GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
           }
-        }
 
-        const int NumArgs = IR::GetRAArgs(IROp->Op);
-        for (int i = NumArgs - 1; i >= 0; --i) {
-          const auto& Arg = IROp->Args[i];
-          if (!Arg.IsInvalid()) {
-            const uint32_t Index = Arg.ID().Value;
-            if (SeenGen[Index] != Gen) {
-              SeenGen[Index] = Gen;
-              IROp->Args[i].SetKill();
+          // Coalescing an SRA store is equivalent to hoisting the store,
+          // implying write-after-write and read-after-write hazards. We can only
+          // coalesce if there is no intervening load/store.
+          //
+          // Since we're walking backwards, RegToSSA tracks
+          // the first load/store after CodeNode. That first instruction is the
+          // store in question iff there is no intervening load/store.
+          //
+          // Reset PreferredReg if that is not the case, ensuring SRA correctness.
+          if (auto Reg = PreferredReg[CodeID]; !Reg.IsInvalid()) {
+            auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
+            IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
+
+            if (CodeNode != DecodeSRANode(Header, Node)) {
+              PreferredReg[CodeID] = PhysicalRegister::Invalid();
+            }
+          }
+
+          const int NumArgs = Meta.RAArgs;
+          for (int i = NumArgs - 1; i >= 0; --i) {
+            const auto& Arg = IROp->Args[i];
+            if (!Arg.IsInvalid()) {
+              const uint32_t Index = Arg.ID().Value;
+              if (SeenGen[Index] != Gen) {
+                SeenGen[Index] = Gen;
+                IROp->Args[i].SetKill();
+              }
             }
           }
         }
@@ -669,8 +675,11 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         continue;
       }
 
+      const auto Meta = IR::GetOpMeta(IROp->Op);
+
       // Static registers must be consistent at SRA load/store. Evict to ensure.
-      if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
+      if (Meta.IsSRA()) {
+        auto Node = DecodeSRANode(IROp, CodeNode);
         auto Reg = DecodeSRAReg(IROp, CodeNode);
         RegisterClassData* Class = &Classes[Reg.Class];
 
@@ -707,7 +716,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // the register file simultaneously.
       //
       // Also update next-use info, again only relevant if we've spilled.
-      int NumArgs = IR::GetRAArgs(IROp->Op);
+      const int NumArgs = Meta.RAArgs;
 
       if (AnySpilledBeforeThisInstruction) {
         for (int s = 0; s < NumArgs; ++s) {
@@ -758,7 +767,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       }
 
       // Assign destinations.
-      if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
+      if (Meta.HasDest() && PhysicalRegister(CodeNode).IsInvalid()) {
         AssignReg(IROp, BlockIROp, CodeNode, IROp);
       }
 

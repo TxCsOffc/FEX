@@ -37,7 +37,9 @@ namespace FEXCore::Frontend {
 // This is only a hint (one slot per hash, no invalidation): a wrong answer ends a unit early and changes nothing else.
 namespace KnownBlocks {
   constexpr uint32_t ENTRY = 1;
-  constexpr unsigned BITS = 20;
+  constexpr unsigned BITS = 18;
+  constexpr unsigned FILTER_BITS = 18; // 32 KB L1D-resident bitset filter (262,144 bits)
+  static std::atomic<uint64_t> Filter[1U << (FILTER_BITS - 6)];
   static std::atomic<uint32_t> Table[1U << BITS];
 
   static bool Enabled() {
@@ -56,11 +58,21 @@ namespace KnownBlocks {
   // 0: not seen, otherwise the tag with or without ENTRY
   static uint32_t Find(uint64_t Address) {
     const uint64_t H = Hash(Address);
+    const uint32_t Bit = static_cast<uint32_t>(H >> (64 - FILTER_BITS));
+    if ((Filter[Bit >> 6].load(std::memory_order_relaxed) & (1ULL << (Bit & 63))) == 0) {
+      return 0;
+    }
     const uint32_t Value = Table[H >> (64 - BITS)].load(std::memory_order_relaxed);
     return (Value & ~ENTRY) == Tag(H) ? Value : 0;
   }
   static void Add(uint64_t Address, bool IsEntry) {
     const uint64_t H = Hash(Address);
+    const uint32_t Bit = static_cast<uint32_t>(H >> (64 - FILTER_BITS));
+    auto& Word = Filter[Bit >> 6];
+    const uint64_t Mask = 1ULL << (Bit & 63);
+    if ((Word.load(std::memory_order_relaxed) & Mask) == 0) {
+      Word.fetch_or(Mask, std::memory_order_relaxed);
+    }
     auto& Slot = Table[H >> (64 - BITS)];
     const uint32_t Value = Tag(H) | (IsEntry ? ENTRY : 0);
     const uint32_t Old = Slot.load(std::memory_order_relaxed);
@@ -131,6 +143,16 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   }
 }
 
+FEXCore::HLE::ExecutableRangeInfo Decoder::QueryExecutableRangeSlow(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  const auto Range = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Address);
+  if (Range.Size) {
+    ExecutableRangeBase = Range.Base;
+    ExecutableRangeEnd = Range.Base + Range.Size;
+    ExecutableRangeWritable = Range.Writable;
+  }
+  return Range;
+}
+
 int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   // Check for wraparound
   if (Address + Size < Address) {
@@ -175,6 +197,19 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
 }
 
 uint8_t Decoder::ReadByte() {
+  if (FastDecodeInRange) [[likely]] {
+    if (InstructionSize == MAX_INST_SIZE) [[unlikely]] {
+      HitNonExecutableRange = true;
+      return 0;
+    }
+    const uint8_t Byte = InstStream.AdjustedInstStream[InstructionSize];
+    if (ExecutableRangeWritable) {
+      Instruction[InstructionSize] = Byte;
+    }
+    InstructionSize++;
+    return Byte;
+  }
+
   std::optional<uint8_t> Byte = PeekByte(0);
   if (!Byte || InstructionSize == MAX_INST_SIZE) {
     HitNonExecutableRange = true;
@@ -188,6 +223,9 @@ uint8_t Decoder::ReadByte() {
 }
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+  if (FastDecodeInRange && InstructionSize + Offset < MAX_INST_SIZE) [[likely]] {
+    return InstStream.AdjustedInstStream[InstructionSize + Offset];
+  }
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
   // Highball: nearly every byte is inside the range that was asked for last
   const bool InRange = ByteAddress >= ExecutableRangeBase && ByteAddress < ExecutableRangeEnd && !Thread->CurrentFrame->State.Dr7;
@@ -202,9 +240,44 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LOGMAN_THROW_A_FMT(Size != 0 && Size <= sizeof(uint64_t), "Unknown data size to read");
 
   uint64_t Res = 0;
-  uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
+
+  if (FastDecodeInRange) [[likely]] {
+    if (InstructionSize + Size <= MAX_INST_SIZE) [[likely]] {
+      std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+      if (ExecutableRangeWritable) {
+        std::memcpy(&Instruction[InstructionSize], &Res, Size);
+      }
+      SkipBytes(Size);
+    } else {
+      HitNonExecutableRange = true;
+      const uint8_t Room = MAX_INST_SIZE - InstructionSize;
+      if (ExecutableRangeWritable && Room) {
+        std::memcpy(&Instruction[InstructionSize], &InstStream.AdjustedInstStream[InstructionSize], Room);
+      }
+      SkipBytes(Room);
+      Res = 0;
+    }
+    if (!Relocations) [[likely]] {
+      return {Res, false};
+    }
+    uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + LastFieldReadOffset);
+    uint32_t SectionOffset = static_cast<uint32_t>(Address - SectionMinAddress);
+    if (auto It = Relocations->find(SectionOffset); It != Relocations->end()) {
+      if (It->second == GuestRelocationType::Rel32 && Size == 4) {
+        return {static_cast<int64_t>(static_cast<int32_t>(Res) - static_cast<int32_t>(EntryPoint)), true};
+      } else if (It->second == GuestRelocationType::Rel64 && Size == 8) {
+        return {static_cast<int64_t>(Res) - static_cast<int64_t>(EntryPoint), true};
+      } else {
+        HitBadRelocation = true;
+        Res = 0;
+      }
+    }
+    return {Res, false};
+  }
+
+  uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
   auto ReadableSize = CheckRangeExecutable(Address, Size);
   if (ReadableSize == Size) {
     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
@@ -643,8 +716,11 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
     } else {
       // Only decode if we haven't pre-decoded
       if (NonGPR.IsNone()) {
-        auto Disp = DecodeModRMs_Disp[Has16BitAddressing];
-        (this->*Disp)(&NonGPR, ModRM);
+        if (Has16BitAddressing) [[unlikely]] {
+          DecodeModRM_16(&NonGPR, ModRM);
+        } else {
+          DecodeModRM_64(&NonGPR, ModRM);
+        }
       }
     }
 
@@ -922,7 +998,6 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
 Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   InstructionSize = 0;
   LastEscapePrefix = 0;
-  Instruction.fill(0);
 
   DecodeInst = &DecodedBuffer[DecodedSize];
   // Highball: as a plain memset this is a call into ntdll for every instruction
@@ -955,8 +1030,11 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
           // All 3DNow! instructions have the second argument as the rm handler
           // We need to decode it upfront to get the displacement out of the way
           if (ModRM.mod != 0b11) {
-            auto Disp = DecodeModRMs_Disp[Has16BitAddressing];
-            (this->*Disp)(&DecodeInst->Src[0], ModRM);
+            if (Has16BitAddressing) [[unlikely]] {
+              DecodeModRM_16(&DecodeInst->Src[0], ModRM);
+            } else {
+              DecodeModRM_64(&DecodeInst->Src[0], ModRM);
+            }
           }
 
           // Take a peek at the op just past the displacement
@@ -1129,7 +1207,7 @@ void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
   const int8_t REXIndex = InstructionSize + ExpectedOffset;
 
   if (DecodeInst->REXIndex != 0 && DecodeInst->REXIndex == REXIndex) {
-    const uint8_t Op = Instruction[REXIndex - 1];
+    const uint8_t Op = (FastDecodeInRange && !ExecutableRangeWritable) ? InstStream.AdjustedInstStream[REXIndex - 1] : Instruction[REXIndex - 1];
     DecodeInst->Flags |= DecodeFlags::FLAG_REX_PREFIX;
 
     // Widening displacement
@@ -1414,6 +1492,18 @@ void Decoder::AddBranchTarget(uint64_t Target) {
     return;
   }
 
+  // Fast path: target lies past all decoded blocks so far (no split possible).
+  if (!BlockInfo.Blocks.empty()) {
+    const auto& Last = BlockInfo.Blocks.back();
+    if (Target >= Last.Entry + Last.Size) {
+      CurrentBlockTargets.insert(Target);
+      if (Target >= DecodeInst->PC + DecodeInst->InstSize && Target < NextBlockStartAddress) {
+        NextBlockStartAddress = Target;
+      }
+      return;
+    }
+  }
+
   auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Target,
                                       [](const auto& a, uint64_t Address) { return a.Entry < Address; });
 
@@ -1659,8 +1749,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       uint64_t RIPToDecode = BlocksToDecode.pop_min();
       VisitedBlocks.emplace(RIPToDecode);
 
-      auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
-                                          [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+      auto BlockSuccIt = (BlockInfo.Blocks.empty() || RIPToDecode > BlockInfo.Blocks.back().Entry) ?
+                           BlockInfo.Blocks.end() :
+                           std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
+                                            [](const auto& a, uint64_t Address) { return a.Entry < Address; });
 
       LOGMAN_THROW_A_FMT(BlockSuccIt == BlockInfo.Blocks.end() || BlockSuccIt->Entry != RIPToDecode, "unexpected");
 
@@ -1711,11 +1803,18 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
+      FastDecodeInRange = OpAddress >= ExecutableRangeBase && OpMaxAddress <= ExecutableRangeEnd && !Thread->CurrentFrame->State.Dr7;
 
-      if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
-        // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
-        // assumption we are most likely trying to explore garbage code.
-        break;
+      if (!EntryBlock && OpMinPage == OpMaxPage) {
+        if (FastDecodeInRange) [[likely]] {
+          if (InstStream.AdjustedInstStream[0] == 0 && InstStream.AdjustedInstStream[1] == 0) [[unlikely]] {
+            break;
+          }
+        } else if (PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
+          // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
+          // assumption we are most likely trying to explore garbage code.
+          break;
+        }
       }
 
       if (OpMinPage != CurrentCodePage) {
@@ -1747,8 +1846,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           return T;
         }();
         bool EndsBeforeUD = false;
-        const bool FastInRange = OpAddress >= ExecutableRangeBase && OpMaxAddress <= ExecutableRangeEnd;
-        if (FastInRange) {
+        if (FastDecodeInRange) [[likely]] {
           const uint8_t* Ptr = InstStream.AdjustedInstStream;
           uint8_t Cls = LegacyUDClass[Ptr[0]];
           if (Cls != 0) [[unlikely]] {
@@ -1963,7 +2061,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
     const char* Env = getenv("HB_FEX_RWX_MAXINST");
     return Env && Env[0] ? strtoull(Env, nullptr, 10) : 0ULL;
   }();
-  EntryWritable = Thread && CTX->SyscallHandler && CTX->SyscallHandler->QueryGuestExecutableRange(Thread, PC).Writable;
+  EntryWritable = Thread && CTX->SyscallHandler && QueryExecutableRangeCached(Thread, PC).Writable;
   // Highball (2026-10-19): HB_FEX_SMC_HOT_MAXINST caps a unit starting on a page a write fault invalidated within
   // HB_FEX_SMC_HOT_SECONDS (default 5); such units also end at calls
   static const uint64_t HotMaxInst = [] {

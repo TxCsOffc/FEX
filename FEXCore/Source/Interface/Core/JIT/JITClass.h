@@ -159,6 +159,12 @@ private:
   fextl::vector<PendingSuspendTrap> PendingSuspendTraps;
 #endif
 
+  struct PendingRetMiss {
+    ARMEmitter::ForwardLabel Label;
+    ARMEmitter::XRegister RipReg;
+  };
+  fextl::vector<PendingRetMiss> PendingRetMisses;
+
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   // Highball: ExitFunctionLink writes a new block and then the branch to it. The thread's code memory stays writable in

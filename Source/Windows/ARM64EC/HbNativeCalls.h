@@ -46,6 +46,8 @@ static std::atomic<size_t> CollidedCount;
 struct ThunkEntry {
   uint64_t ThunkAddr;
   uint64_t SlowTarget;
+  uint64_t AuxTarget;
+  uint64_t AuxPtr;
   FEXCore::HLE::HbNativeStubKind Kind;
 };
 static ThunkEntry ThunkTable[1 << TABLE_BITS];
@@ -56,6 +58,82 @@ static uint8_t* StubPage;
 static int Mode;
 
 static constexpr uint8_t WineThunkPattern[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9};
+
+// Extract ntdll's addr_wait_table pointer from Wine's ARM64EC RtlWakeAddressAll after verifying the exact
+// 256-bucket, 24-byte-stride, +0x14 waiters-count check. Returns 0 if anything differs.
+static uint64_t FindWineAddrWaitTable(uint64_t WakeAllAddr, uint64_t NtBase, uint64_t NtSize) {
+  if (!WakeAllAddr || WakeAllAddr < NtBase || WakeAllAddr + 192 > NtBase + NtSize || (WakeAllAddr & 3)) {
+    return 0;
+  }
+  const auto* Insns = reinterpret_cast<const uint32_t*>(WakeAllAddr);
+  for (size_t i = 0; i + 7 < 48; ++i) {
+    // ubfx X_bucket, X_addr, #4, #8  (0xd3442c00 | (Rn<<5) | Rd)
+    const uint32_t I0 = Insns[i];
+    if ((I0 & 0xfffffc00U) != 0xd3442c00U) {
+      continue;
+    }
+    const uint32_t BucketReg = I0 & 31U;
+    // mov W_stride, #0x18 (0x52800300 | Rd)
+    const uint32_t I1 = Insns[i + 1];
+    if ((I1 & 0xffffffe0U) != 0x52800300U) {
+      continue;
+    }
+    const uint32_t StrideReg = I1 & 31U;
+    // adrp X_base, page
+    const uint32_t I2 = Insns[i + 2];
+    if ((I2 & 0x9f000000U) != 0x90000000U) {
+      continue;
+    }
+    const uint32_t BaseReg = I2 & 31U;
+    // add X_base, X_base, #imm12 (unshifted)
+    const uint32_t I3 = Insns[i + 3];
+    if ((I3 & 0xffc003ffU) != (0x91000000U | (BaseReg << 5) | BaseReg)) {
+      continue;
+    }
+    // dmb ish
+    if (Insns[i + 4] != 0xd5033bbfU) {
+      continue;
+    }
+    // umaddl X_entry, W_bucket, W_stride, X_base
+    const uint32_t I5 = Insns[i + 5];
+    if ((I5 & 0xffffffe0U) != (0x9ba00000U | (StrideReg << 16) | (BaseReg << 10) | (BucketReg << 5))) {
+      continue;
+    }
+    const uint32_t EntryReg = I5 & 31U;
+    // ldr W_waiters, [X_entry, #0x14]
+    const uint32_t I6 = Insns[i + 6];
+    if ((I6 & 0xffffffe0U) != (0xb9400000U | (5U << 10) | (EntryReg << 5))) {
+      continue;
+    }
+    const uint32_t WaitersReg = I6 & 31U;
+    // cbz W_waiters, target
+    const uint32_t I7 = Insns[i + 7];
+    if ((I7 & 0xff00001fU) != (0x34000000U | WaitersReg)) {
+      continue;
+    }
+    // Decode adrp + add target address
+    const uint64_t AdrpPC = (WakeAllAddr + (i + 2) * 4) & ~0xFFFULL;
+    const uint32_t ImmLo = (I2 >> 29) & 3U;
+    const uint32_t ImmHi = (I2 >> 5) & 0x7ffffU;
+    int64_t Imm21 = static_cast<int64_t>((ImmHi << 2) | ImmLo);
+    if (Imm21 & (1LL << 20)) {
+      Imm21 -= (1LL << 21);
+    }
+    const uint32_t AddImm12 = (I3 >> 10) & 0xfffU;
+    const uint64_t TableAddr = static_cast<uint64_t>(static_cast<int64_t>(AdrpPC) + (Imm21 << 12)) + AddImm12;
+    if (TableAddr < NtBase || TableAddr + 256 * 24 > NtBase + NtSize) {
+      return 0;
+    }
+    SRWLOCK Dummy = SRWLOCK_INIT;
+    const uint64_t Bucket = (reinterpret_cast<uint64_t>(&Dummy) >> 4) & 0xffU;
+    const uint32_t Waiters = *reinterpret_cast<const volatile uint32_t*>(TableAddr + Bucket * 24 + 0x14);
+    if (Waiters != 0) {
+      return 0;
+    }
+    return TableAddr;
+  }
+  return 0;
+}
 
 static FEXCore::HLE::HbNativeStubKind StubKindByIndex(size_t Index) {
   using K = FEXCore::HLE::HbNativeStubKind;
@@ -82,19 +160,21 @@ static FEXCore::HLE::HbNativeStubKind StubKindByIndex(size_t Index) {
   return Index < std::size(Kinds) ? Kinds[Index] : K::None;
 }
 
-static void AddThunk(uint64_t ThunkAddr, uint64_t SlowTarget, FEXCore::HLE::HbNativeStubKind Kind) {
+static void AddThunk(uint64_t ThunkAddr, uint64_t SlowTarget, FEXCore::HLE::HbNativeStubKind Kind, uint64_t AuxTarget = 0, uint64_t AuxPtr = 0) {
   auto& E = ThunkTable[(ThunkAddr >> 2) & ((1 << TABLE_BITS) - 1)];
   if (E.ThunkAddr == ThunkAddr) {
     return;
   }
   if (E.ThunkAddr) {
     if (const size_t Count = ThunkCollidedCount.load(); Count < std::size(ThunkCollided)) {
-      ThunkCollided[Count] = {ThunkAddr, SlowTarget, Kind};
+      ThunkCollided[Count] = {ThunkAddr, SlowTarget, AuxTarget, AuxPtr, Kind};
       ThunkCollidedCount.store(Count + 1, std::memory_order_release);
     }
     return;
   }
   E.SlowTarget = SlowTarget;
+  E.AuxTarget = AuxTarget;
+  E.AuxPtr = AuxPtr;
   E.Kind = Kind;
   __atomic_store_n(&E.ThunkAddr, ThunkAddr, __ATOMIC_RELEASE);
 }
@@ -140,7 +220,7 @@ static FEXCore::HLE::HbNativeStubInfo LookupDirectStub(uint64_t Entry) {
   if (Target != Found->SlowTarget) {
     return {};
   }
-  return {Found->Kind, Found->SlowTarget};
+  return {Found->Kind, Found->SlowTarget, Found->AuxTarget, Found->AuxPtr};
 }
 
 static constexpr const char* KeepFPCR[] = {
@@ -388,6 +468,16 @@ static void HandleImageMap(uint64_t Base, std::string_view Name) {
         if (!strcmp(Stub, HbStubs[i].Name)) {
           AddStub(Alias);
         }
+      }
+    }
+    // Direct ARM64 stub for RtlReleaseSRWLockExclusive when ntdll's addr_wait_table layout matches.
+    if (Is("ntdll.dll")) {
+      uint64_t ReleaseThunk = 0;
+      const uint64_t ReleaseEC = Resolve("RtlReleaseSRWLockExclusive", &ReleaseThunk);
+      const uint64_t WakeAllEC = Resolve("RtlWakeAddressAll");
+      const uint64_t WaitTable = FindWineAddrWaitTable(WakeAllEC, Base, Nt->OptionalHeader.SizeOfImage);
+      if (ReleaseThunk && ReleaseEC && WakeAllEC && WaitTable) {
+        AddThunk(ReleaseThunk, ReleaseEC, FEXCore::HLE::HbNativeStubKind::RtlReleaseSRWLockExclusive, WakeAllEC, WaitTable + 0x14);
       }
     }
   }
