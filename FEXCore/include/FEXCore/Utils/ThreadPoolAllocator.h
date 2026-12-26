@@ -17,6 +17,30 @@
 
 namespace FEXCore::Utils {
 /**
+ * @brief Highball: the ARM counter as a steady clock
+ *
+ * The three pools around a translation ask for the time nine times. On Windows std::chrono::steady_clock is
+ * QueryPerformanceCounter, a system call under Wine: more than half a microsecond for each new block.
+ */
+#if defined(ARCHITECTURE_arm64ec)
+struct CounterClock {
+  using duration = std::chrono::nanoseconds;
+  using rep = duration::rep;
+  using period = duration::period;
+  using time_point = std::chrono::time_point<CounterClock>;
+  static constexpr bool is_steady = true;
+
+  static time_point now() noexcept {
+    uint64_t Ticks, Frequency;
+    __asm volatile("mrs %[t], CNTVCT_EL0; mrs %[f], CNTFRQ_EL0" : [t] "=r"(Ticks), [f] "=r"(Frequency));
+    return time_point {duration {static_cast<rep>(Ticks / Frequency * 1'000'000'000 + Ticks % Frequency * 1'000'000'000 / Frequency)}};
+  }
+};
+#else
+using CounterClock = std::chrono::steady_clock;
+#endif
+
+/**
  * @brief An intrusive thread pool allocator
  *
  * Requires coordination between the allocator and its clients to efficiently share memory allocations between threads.
@@ -50,7 +74,7 @@ public:
   /**
    * @brief steady_clock to ensure long running applications don't hit any timeskip problems.
    */
-  using ClockType = std::chrono::steady_clock;
+  using ClockType = CounterClock;
   /**
    * @brief Atomic flag state for letting the client know if it owns the buffer
    */
@@ -574,7 +598,7 @@ public:
     // Disowning = cheap, unclaiming = expensive
     ThreadAllocator.DisownBuffer(Info);
 
-    auto Now = std::chrono::steady_clock::now();
+    auto Now = CounterClock::now();
     if ((Now - Previous) >= std::chrono::duration(std::chrono::milliseconds(PeriodMS))) {
       if (CountPer < PeriodFrequency) {
         // Only unclaim the buffer if our buffer usage isn't excessive in the last period
@@ -613,6 +637,6 @@ private:
 
   // Threshold counting
   uint64_t CountPer {};
-  std::chrono::steady_clock::time_point Previous;
+  CounterClock::time_point Previous;
 };
 } // namespace FEXCore::Utils

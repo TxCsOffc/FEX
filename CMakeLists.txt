@@ -708,6 +708,16 @@ endif()
 add_subdirectory(External/SoftFloat-3e/)
 add_subdirectory(External/cephes/)
 add_subdirectory(FEXHeaderUtils/)
+# Highball: profile-guided build of the ARM64EC library. HB_PGO_GEN writes a profile for each process that ends
+# (Source/Windows/ARM64EC/ProfileDump.cpp), HB_PGO_USE builds with the merged file (llvm-profdata merge).
+option(HB_PGO_GEN "Build the ARM64EC library with profile counters" OFF)
+set(HB_PGO_USE "" CACHE FILEPATH "Merged profile (.profdata) to build with")
+if (HB_PGO_GEN)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-fprofile-generate -mllvm -disable-vp=true>")
+elseif (HB_PGO_USE)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-fprofile-use=${HB_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin>")
+endif()
+
 add_subdirectory(CodeEmitter/)
 add_subdirectory(FEXCore/)
 

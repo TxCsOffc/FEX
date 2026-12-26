@@ -31,6 +31,7 @@ $end_info$
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <FEXCore/Core/Context.h>
 #include <utility>
 #include <variant>
 
@@ -151,6 +152,28 @@ private:
   fextl::vector<PendingJumpThunk> PendingJumpThunks;
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+
+  // Highball: ExitFunctionLink writes a new block and then the branch to it. The thread's code memory stays writable in
+  // between, which saves two of four switches (a system call each). It only runs C++ code until HbEndWriteBatch.
+  bool HbWriteBatch {};
+  bool HbWriteOpen {};
+  void HbBeginWrite() {
+    if (!HbWriteOpen) {
+      FEXCore::Context::HbJitWrite(true);
+      HbWriteOpen = HbWriteBatch;
+    }
+  }
+  void HbEndWrite() {
+    if (!HbWriteOpen) {
+      FEXCore::Context::HbJitWrite(false);
+    }
+  }
+  void HbEndWriteBatch() {
+    HbWriteBatch = false;
+    if (std::exchange(HbWriteOpen, false)) {
+      FEXCore::Context::HbJitWrite(false);
+    }
+  }
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
 

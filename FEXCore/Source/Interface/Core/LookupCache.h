@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include "Interface/Context/Context.h"
+#include <FEXCore/Utils/ThreadPoolAllocator.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SHMStats.h>
 #include <FEXCore/Utils/WritePriorityMutex.h>
@@ -467,7 +468,7 @@ public:
     // Keeping track not L1 misses, but specifically L2/L3 hits.
     L2L3CacheHits += Lookups;
 
-    const auto CurrentTime = std::chrono::system_clock::now();
+    const auto CurrentTime = FEXCore::Utils::CounterClock::now();
     const auto Period = CurrentTime - LastPeriod;
     // Highball: don't wait out the period (it doubled once a second, 7 s to full size) when it is clearly too small
     if (Period >= SamplePeriod || (L2L3CacheHits >= CurrentL1Entries / 2 && CurrentL1Entries < MAX_L1_ENTRIES)) {
@@ -775,7 +776,7 @@ private:
 
   size_t CurrentL1Entries = MIN_L1_ENTRIES;
   uint64_t L2L3CacheHits {};
-  std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
+  FEXCore::Utils::CounterClock::time_point LastPeriod {};
   constexpr static std::chrono::seconds SamplePeriod {1};
   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);

@@ -78,6 +78,9 @@ private:
   // Map of assigned registers. Does not grow beyond the initial set.
   fextl::vector<PhysicalRegister> SSAToReg;
 
+  // Number of nodes before the pass. Both arrays may be larger
+  uint32_t OldNodes {};
+
   // Maps defs to their assigned spill slot + 1, or 0 if not spilled.
   fextl::vector<unsigned> SpillSlots;
 
@@ -140,7 +143,7 @@ private:
 
   bool IsInRegisterFile(Ref Node) const {
     auto ID = IR->GetID(Node).Value;
-    LOGMAN_THROW_A_FMT(ID < SSAToReg.size(), "Only old nodes looked up");
+    LOGMAN_THROW_A_FMT(ID < OldNodes, "Only old nodes looked up");
 
     const PhysicalRegister Reg = SSAToReg[ID];
     const RegisterClassData* Class = GetClass(Reg);
@@ -355,7 +358,7 @@ private:
     Class->RegToSSA[Reg.Reg] = Node;
 
     uint32_t Index = IR->GetID(Node).Value;
-    if (Index < SSAToReg.size()) {
+    if (Index < OldNodes) {
       SSAToReg[Index] = Reg;
     }
   }
@@ -378,7 +381,7 @@ private:
     const uint32_t Node = IR->GetID(CodeNode).Value;
 
     // Prioritize preferred registers.
-    if (Node < PreferredReg.size()) {
+    if (Node < OldNodes) {
       if (PhysicalRegister Reg = PreferredReg[Node]; !Reg.IsInvalid()) {
         RegisterClassData* Class = GetClass(Reg);
         uint32_t RegBits = GetRegBits(Reg);
@@ -558,8 +561,17 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   auto IR_ = IREmit->ViewIR();
   IR = &IR_;
 
-  PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
-  SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+  // Highball: one memset each instead of element by element. They only grow, clear() would undo that
+  OldNodes = IR->GetSSACount();
+  const auto Reset = [Count = OldNodes](fextl::vector<PhysicalRegister>& Vector) {
+    static_assert(sizeof(PhysicalRegister) == 1 && uint8_t(RegClass::Invalid) == 0);
+    if (Vector.size() < Count) {
+      Vector.resize(Count, PhysicalRegister::Invalid());
+    }
+    memset(static_cast<void*>(Vector.data()), 0, Count);
+  };
+  Reset(PreferredReg);
+  Reset(SSAToReg);
   Seen.resize(IR->GetSSACount(), false);
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
@@ -759,8 +771,6 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     }
   }
 
-  PreferredReg.clear();
-  SSAToReg.clear();
   SpillSlots.clear();
   NextUses.clear();
   Seen.clear();

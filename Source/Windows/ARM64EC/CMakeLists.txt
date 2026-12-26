@@ -4,6 +4,12 @@ add_library(arm64ecfex SHARED
   libarm64ecfex.def
   $<TARGET_OBJECTS:FEXCore_object>)
 
+if (HB_PGO_GEN)
+  target_sources(arm64ecfex PRIVATE ProfileDump.cpp)
+  target_compile_definitions(arm64ecfex PRIVATE HB_PGO_GEN=1)
+  set_source_files_properties(ProfileDump.cpp PROPERTIES COMPILE_OPTIONS "-fno-profile-generate")
+endif()
+
 patch_library_wine(arm64ecfex)
 
 target_include_directories(arm64ecfex PRIVATE

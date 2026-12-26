@@ -77,6 +77,14 @@ public:
   // Whether the guest memory still holds the bytes the instructions were decoded from (self-modifying code check)
   bool DecodedCodeUnchanged() const;
 
+  // Highball: whether an instruction of the unit could not be decoded (InstSize 0)
+  bool HasFailedDecode() const {
+    return FailedDecode;
+  }
+
+  // Highball: remember the blocks of the unit that was just compiled
+  void MarkKnownBlocks() const;
+
   uint64_t DecodedMinAddress {};
   uint64_t DecodedMaxAddress {~0ULL};
 
@@ -126,6 +134,11 @@ private:
   bool InstCanContinue() const;
 
   void AddBranchTarget(uint64_t Target);
+
+  // Highball: whether this unit should leave at Target because it was translated before (KnownBlocks)
+  bool EndAtKnownBlock(uint64_t Target);
+  bool UseKnownBlocks {};
+  bool EntryKnown {};
 
   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
   void PruneInlinedBranchDataMasks();
@@ -206,7 +219,8 @@ private:
   std::array<uint8_t, MAX_INST_SIZE> Instruction;
 
   // Where each decoded instruction was read from and its bytes as they were read, in decode order
-  fextl::vector<std::pair<const uint8_t*, uint8_t>> DecodedCode;
+  fextl::vector<std::pair<const uint8_t*, size_t>> DecodedCode; // Consecutive instructions are one entry
+  bool FailedDecode {};
   fextl::vector<uint8_t> DecodedCodeBytes;
   uint8_t LastEscapePrefix {};
   FEXCore::X86Tables::DecodedInst* DecodeInst;

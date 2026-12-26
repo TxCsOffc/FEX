@@ -28,7 +28,48 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/fextl/set.h>
 
+#include <atomic>
+
 namespace FEXCore::Frontend {
+// Highball: the guest addresses where blocks of finished units start. A function with a switch is entered again at each
+// case, and every one of those units used to translate the rest of the function again. HB_FEX_KNOWN_BLOCKS=0 turns it off.
+//
+// This is only a hint (one slot per hash, no invalidation): a wrong answer ends a unit early and changes nothing else.
+namespace KnownBlocks {
+  constexpr uint32_t ENTRY = 1;
+  constexpr unsigned BITS = 20;
+  static std::atomic<uint32_t> Table[1U << BITS];
+
+  static bool Enabled() {
+    static const bool Value = [] {
+      const char* Env = getenv("HB_FEX_KNOWN_BLOCKS");
+      return !Env || Env[0] != '0';
+    }();
+    return Value;
+  }
+  static uint64_t Hash(uint64_t Address) {
+    return Address * 0x9E3779B97F4A7C15ULL;
+  }
+  static uint32_t Tag(uint64_t H) {
+    return (static_cast<uint32_t>(H >> 12) | 2) & ~ENTRY;
+  }
+  // 0: not seen, otherwise the tag with or without ENTRY
+  static uint32_t Find(uint64_t Address) {
+    const uint64_t H = Hash(Address);
+    const uint32_t Value = Table[H >> (64 - BITS)].load(std::memory_order_relaxed);
+    return (Value & ~ENTRY) == Tag(H) ? Value : 0;
+  }
+  static void Add(uint64_t Address, bool IsEntry) {
+    const uint64_t H = Hash(Address);
+    auto& Slot = Table[H >> (64 - BITS)];
+    const uint32_t Value = Tag(H) | (IsEntry ? ENTRY : 0);
+    const uint32_t Old = Slot.load(std::memory_order_relaxed);
+    if (Old != Value && Old != (Value | ENTRY)) {
+      Slot.store(Value, std::memory_order_relaxed);
+    }
+  }
+} // namespace KnownBlocks
+
 #include "Interface/Core/VSyscall/VSyscall.inc"
 
 using namespace FEXCore::X86Tables;
@@ -148,7 +189,9 @@ uint8_t Decoder::ReadByte() {
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
-  if (CheckRangeExecutable(ByteAddress, 1) == 1) {
+  // Highball: nearly every byte is inside the range that was asked for last
+  const bool InRange = ByteAddress >= ExecutableRangeBase && ByteAddress < ExecutableRangeEnd && !Thread->CurrentFrame->State.Dr7;
+  if (InRange || CheckRangeExecutable(ByteAddress, 1) == 1) {
     return InstStream.AdjustedInstStream[InstructionSize + Offset];
   } else {
     return std::nullopt;
@@ -882,7 +925,8 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   Instruction.fill(0);
 
   DecodeInst = &DecodedBuffer[DecodedSize];
-  memset(DecodeInst, 0, sizeof(DecodedInst));
+  // Highball: as a plain memset this is a call into ntdll for every instruction
+  __builtin_memset_inline(DecodeInst, 0, sizeof(DecodedInst));
   DecodeInst->PC = PC;
 
   for (;;) {
@@ -1165,6 +1209,31 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
   return DecodedBlockStatus::SUCCESS;
 }
 
+bool Decoder::EndAtKnownBlock(uint64_t Target) {
+  if (!UseKnownBlocks || Target == EntryPoint) {
+    return false;
+  }
+  const uint32_t Known = KnownBlocks::Find(Target);
+  if (!Known) {
+    return false;
+  }
+  if (Known & KnownBlocks::ENTRY) {
+    // Leave to the translation that is there, unless it was invalidated since
+    return Thread->LookupCache->FindBlock(Thread, Target) != 0;
+  }
+  // Inside another unit, where it can't be entered. If it runs, it becomes a unit of its own (once), and later ones end
+  // at it. That unit doesn't end at such blocks, or it would fall apart into tiny ones.
+  return !EntryKnown;
+}
+
+void Decoder::MarkKnownBlocks() const {
+  if (UseKnownBlocks) {
+    for (const auto& Block : BlockInfo.Blocks) {
+      KnownBlocks::Add(Block.Entry, Block.IsEntryPoint);
+    }
+  }
+}
+
 void Decoder::BranchTargetInMultiblockRange() {
   if (!CTX->Config.Multiblock) {
     return;
@@ -1222,7 +1291,9 @@ void Decoder::BranchTargetInMultiblockRange() {
 
   if (Conditional) {
     // If we are conditional then a target can be the instruction past the conditional instruction
-    AddBranchTarget(InstEnd);
+    if (!EndAtKnownBlock(InstEnd)) {
+      AddBranchTarget(InstEnd);
+    }
   }
 
   // If the target RIP is x86 code within the symbol ranges then we are golden
@@ -1242,7 +1313,9 @@ void Decoder::BranchTargetInMultiblockRange() {
       MaxCondBranchBackwards = std::min(MaxCondBranchBackwards, TargetRIP);
     }
 
-    AddBranchTarget(TargetRIP);
+    if (!EndAtKnownBlock(TargetRIP)) {
+      AddBranchTarget(TargetRIP);
+    }
   } else {
     if (ExternalBranches) {
       ExternalBranches->insert(TargetRIP);
@@ -1634,6 +1707,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       auto OpAddress = BlockIt->Entry + PCOffset;
       auto OpMaxAddress = OpAddress + MAX_INST_SIZE;
 
+      if (BlockIt->NumInstructions && OpAddress != NextBlockStartAddress && EndAtKnownBlock(OpAddress)) {
+        break;
+      }
+
       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
 
@@ -1690,7 +1767,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       const uint8_t* InstBytes = InstStream.AdjustedInstStream;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
       if (DecodeInst->InstSize) {
-        DecodedCode.emplace_back(InstBytes, DecodeInst->InstSize);
+        if (!DecodedCode.empty() && DecodedCode.back().first + DecodedCode.back().second == InstBytes) {
+          DecodedCode.back().second += DecodeInst->InstSize;
+        } else {
+          DecodedCode.emplace_back(InstBytes, DecodeInst->InstSize);
+        }
         DecodedCodeBytes.insert(DecodedCodeBytes.end(), Instruction.begin(), Instruction.begin() + DecodeInst->InstSize);
       }
       if (HitBadRelocation) {
@@ -1714,6 +1795,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       ++TotalInstructions;
       ++DecodedSize;
       ++BlockIt->NumInstructions;
+      FailedDecode |= DecodeInst->InstSize == 0;
       BlockIt->Size += DecodeInst->InstSize;
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -1842,6 +1924,7 @@ bool Decoder::DecodedCodeUnchanged() const {
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   DecodedCode.clear();
+  FailedDecode = false;
   DecodedCodeBytes.clear();
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.Blocks.clear();
@@ -1891,6 +1974,9 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   EntryPoint = PC;
   BlockInfo.EntryPoints = {PC};
+  UseKnownBlocks = KnownBlocks::Enabled() && CTX->Config.Multiblock && MaxInst != 1 && BlockInfo.Is64BitMode &&
+                   !CTX->GetCodeCache().IsGeneratingCache && !CTX->DiskCache.IsReadingDiskCache() && !CTX->DiskCache.IsWritingDiskCache();
+  EntryKnown = UseKnownBlocks && KnownBlocks::Find(PC) != 0;
 
   TotalInstructions = 0;
 

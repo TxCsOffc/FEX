@@ -1138,6 +1138,9 @@ static void SuspendAllThreads() {
   }
 }
 
+#ifdef HB_PGO_GEN
+void HbDumpProfile();
+#endif
 void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
   if (After == false) {
     // Someone called `NtTerminateProcess`. It is FEX's responsibility to spin down the threads in this moment.
@@ -1146,6 +1149,9 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
     // This isn't 100% correct since another process calling `NtTerminateProcess` on our current process will SIGQUIT without warning.
     // We need WINE patches to capture this properly.
     SuspendAllThreads();
+#ifdef HB_PGO_GEN
+    HbDumpProfile();
+#endif
   }
 }
 

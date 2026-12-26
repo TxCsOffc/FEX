@@ -1465,7 +1465,7 @@ RecompileForSMC:
     // write either happened before the decode or faults and waits for this compilation to finish. Protecting before
     // decoding would close the window too, but the writer then faults again on every recompile and can livelock.
     bool RecheckFailedDecode = false;
-    if (RetireFaultBlocksEnabled()) {
+    if (RetireFaultBlocksEnabled() && Thread->FrontendDecoder->HasFailedDecode()) {
       for (const auto& Block : BlockInfo->Blocks) {
         for (uint64_t i = 0; i < Block.NumInstructions; ++i) {
           RecheckFailedDecode |= Block.DecodedInstructions[i].InstSize == 0;
@@ -1513,6 +1513,15 @@ RecompileForSMC:
   if (NeedsAddGuestCodeRanges) {
     bool FailedInstruction = false;
     for (const auto& B : Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks) {
+      if (!Thread->FrontendDecoder->HasFailedDecode()) {
+        // A block's instructions follow each other
+        if (!CodeRanges.empty() && CodeRanges.back().first + CodeRanges.back().second == B.Entry) {
+          CodeRanges.back().second += B.Size;
+        } else if (B.Size) {
+          CodeRanges.emplace_back(B.Entry, B.Size);
+        }
+        continue;
+      }
       bool HasDecodedInstruction = false;
       for (uint64_t i = 0; i < B.NumInstructions; i++) {
         const auto& I = B.DecodedInstructions[i];
@@ -1580,6 +1589,7 @@ RecompileForSMC:
     // Highball (diagnosis v13): same = entry points inserted
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresUnchanged, 1);
   }
+  Thread->FrontendDecoder->MarkKnownBlocks();
 
   // Clear any relocations that might have been generated
   if (!CodeCache.IsGeneratingCache) {
